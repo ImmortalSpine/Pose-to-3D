@@ -271,3 +271,4 @@ export async function loadMedicalSkeletonGLB(url = './skeleton.glb') {
 
     return meshMap;
 }
+

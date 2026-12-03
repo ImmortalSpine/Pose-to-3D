@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>AnatoPose 3D - Anatomical Skeleton Pose Estimator</title>
+    <link rel="stylesheet" href="style.css?v=17.0">
+
+    <!-- MediaPipe Holistic (33 body landmarks + 21 hand landmarks per side) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js" crossorigin="anonymous"></script>
+
+    <!-- Import Map for ES Module Three.js & OrbitControls -->
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+</head>
+<body>
+    <header>
+        <div class="brand">
+            <span>AnatoPose 3D</span>
+        </div>
+        <div class="header-actions">
+            <label class="btn btn-primary" for="fileInput">
+                <span>📁 Upload Reference Image</span>
+            </label>
+            <input type="file" id="fileInput" accept="image/*" style="display:none">
+        </div>
+    </header>
+
+    <div class="main-container">
+        <!-- Left: Reference Image Panel -->
+        <div class="panel-column image-panel" id="imagePanel">
+            <div class="panel-header-bar">
+                <span class="panel-header-title">Reference Image</span>
+                <div class="panel-header-tools">
+                    <button class="btn btn-xs" id="btnToggle2DLandmarks" style="display:none;">Hide Landmarks</button>
+                </div>
+            </div>
+            <div class="image-wrapper" id="imageWrapper">
+                <div class="empty-image-placeholder" id="emptyPlaceholder">
+                    <div class="empty-icon">📷</div>
+                    <div style="font-weight: 600; margin-bottom: 4px;">No Reference Image Loaded</div>
+                    <div class="empty-sub">Drag &amp; drop an image to the upload panel, or click Upload above</div>
+                </div>
+                <img id="referenceImage" alt="Reference Image" style="display:none;">
+                <canvas id="landmarkOverlayCanvas" style="display:none;"></canvas>
+            </div>
+        </div>
+
+        <!-- Center: 3D Skeleton Viewport -->
+        <div class="panel-column viewport-panel" id="viewportPanel">
+            <div class="panel-header-bar">
+                <span class="panel-header-title">3D Skeleton</span>
+                <div class="view-gizmo-bar">
+                    <button class="gizmo-btn active" id="btnFrontView" title="Front View">Front</button>
+                    <button class="gizmo-btn" id="btnSideView" title="Side View">Side</button>
+                    <button class="gizmo-btn" id="btnBackView" title="Back View">Back</button>
+                    <button class="gizmo-btn" id="btnTopView" title="Top View">Top</button>
+                    <button class="gizmo-btn" id="btnResetCamera" title="Frame Full Skeleton (Shortcut F)">Center</button>
+                </div>
+            </div>
+            <div class="viewport-canvas-container" id="viewportArea">
+                <canvas id="canvas3d"></canvas>
+
+                <!-- Floating Anatomical Part Inspector Card (Draggable, Hide & Per-Part Fade) -->
+                <div class="part-inspector-card" id="partInspectorCard" style="display:none;" role="dialog" aria-label="Anatomical Part Inspector">
+                    <div class="part-card-header">
+                        <div class="part-card-titles">
+                            <div class="part-card-title" id="partCardTitle">Clavicle</div>
+                            <div class="part-card-meta" id="partCardMeta">Bone</div>
+                        </div>
+                        <button class="part-card-close" id="btnPartCardClose" type="button" title="Close">✕</button>
+                    </div>
+                    <div class="part-card-actions">
+                        <button class="part-card-btn" id="btnPartHide" type="button" title="Hide this bone">Hide</button>
+                        <button class="part-card-btn" id="btnPartFade" type="button" title="Adjust opacity for this bone">
+                            <span>Fade</span>
+                            <span class="part-card-caret">▾</span>
+                        </button>
+                    </div>
+                    <div class="part-card-fade-row" id="partFadeRow" style="display:none;">
+                        <div class="part-fade-header">
+                            <span>Opacity</span>
+                            <span class="part-fade-val" id="valPartOpacity">100%</span>
+                            <button class="part-fade-reset" id="btnPartOpacityReset" type="button" title="Reset to 100% opaque">100%</button>
+                        </div>
+                        <input type="range" class="range-slider" id="sliderPartOpacity" min="10" max="100" value="100">
+                    </div>
+                </div>
+
+                <!-- Floating Canvas Zoom Controls -->
+                <div class="viewport-floating-controls">
+                    <button class="viewport-float-btn" id="btnFloatZoomIn" title="Zoom In (Scroll Up / +)">➕</button>
+                    <button class="viewport-float-btn" id="btnFloatZoomOut" title="Zoom Out (Scroll Down / -)">➖</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Right Sidebar Controls -->
+        <aside class="sidebar">
+            <!-- 1. Image Upload -->
+            <div class="panel-section">
+                <div class="panel-title">1. Reference Image Input</div>
+                <div class="drop-zone" id="dropZone">
+                    <div class="drop-icon">📷</div>
+                    <div class="drop-hint">Drag &amp; drop an image here, or click to upload</div>
+                </div>
+            </div>
+
+            <!-- 2. Skeleton Structure Visibility -->
+            <div class="panel-section">
+                <div class="panel-title">
+                    <span>2. Skeleton Structure</span>
+                </div>
+                <div class="gender-buttons">
+                    <button class="btn btn-sm" id="btnPartUndo" title="Restore the last hidden bone">↩ Undo Hide</button>
+                    <button class="btn btn-sm" id="btnRestoreAllParts" title="Show all hidden bones and reset opacity">↺ Show All</button>
+                </div>
+            </div>
+
+            <!-- 3. Pose Tuning Sliders -->
+            <div class="panel-section">
+                <div class="panel-title">
+                    <span>3. Pose Tuning</span>
+                    <button class="btn btn-sm" id="btnResetPose">Reset to AI Pose</button>
+                </div>
+
+                <!-- Group 1: Torso & Pelvis -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Torso &amp; Pelvis</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Thoracic Yaw</span>
+                                <span class="control-val" id="valThoracicYaw">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderThoracicYaw" min="-180" max="180" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Thoracic Pitch</span>
+                                <span class="control-val" id="valThoracicPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderThoracicPitch" min="-35" max="35" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Thoracic Roll</span>
+                                <span class="control-val" id="valThoracicRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderThoracicRoll" min="-30" max="30" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Pelvis Roll</span>
+                                <span class="control-val" id="valPelvisRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderPelvisRoll" min="-30" max="30" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Lumbar Bend</span>
+                                <span class="control-val" id="valLumbarRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLumbarRoll" min="-35" max="35" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Lumbar S-Curve</span>
+                                <span class="control-val" id="valLumbarPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLumbarPitch" min="-30" max="30" value="0">
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Group 2: Head & Neck -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Head &amp; Neck</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Head Yaw</span>
+                                <span class="control-val" id="valHeadYaw">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderHeadYaw" min="-180" max="180" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Head Pitch</span>
+                                <span class="control-val" id="valHeadPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderHeadPitch" min="-35" max="35" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Head Roll</span>
+                                <span class="control-val" id="valHeadRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderHeadRoll" min="-30" max="30" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Neck Pitch</span>
+                                <span class="control-val" id="valNeckPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderNeckPitch" min="-30" max="30" value="0">
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Group 3: Right Arm & Hand -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Right Arm &amp; Hand</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Arm Roll (Abduction)</span>
+                                <span class="control-val" id="valRightArmRoll">-7°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightArmRoll" min="-185" max="50" value="-7">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Arm Pitch (Flexion)</span>
+                                <span class="control-val" id="valRightArmPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightArmPitch" min="-125" max="125" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Arm Yaw (Rotation)</span>
+                                <span class="control-val" id="valRightArmYaw">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightArmYaw" min="-125" max="125" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Elbow Flex</span>
+                                <span class="control-val" id="valRightElbowFlex">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightElbowFlex" min="0" max="150" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Radius Twist (Pronation)</span>
+                                <span class="control-val" id="valRightForearmTwist">85°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightForearmTwist" min="0" max="180" value="85">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Hand Gesture</span>
+                            </div>
+                            <select class="form-select" id="selectRightHandGesture" style="width: 100%; background: #1a1a24; color: #eee; border: 1px solid #3d3d52; padding: 6px 10px; border-radius: 6px; margin-top: 4px; font-size: 13px;">
+                                <option value="auto">✨ AI Tracking (21-Point)</option>
+                                <option value="point">Point</option>
+                                <option value="peace">Peace / Victory</option>
+                                <option value="thumbsUp">Thumbs Up</option>
+                                <option value="ok">OK Sign</option>
+                                <option value="relaxed">Relaxed</option>
+                                <option value="fist">Fist</option>
+                                <option value="open">Open Palm</option>
+                            </select>
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Group 4: Left Arm & Hand -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Left Arm &amp; Hand</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Arm Roll (Abduction)</span>
+                                <span class="control-val" id="valLeftArmRoll">7°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftArmRoll" min="-50" max="185" value="7">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Arm Pitch (Flexion)</span>
+                                <span class="control-val" id="valLeftArmPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftArmPitch" min="-125" max="125" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Arm Yaw (Rotation)</span>
+                                <span class="control-val" id="valLeftArmYaw">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftArmYaw" min="-125" max="125" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Elbow Flex</span>
+                                <span class="control-val" id="valLeftElbowFlex">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftElbowFlex" min="0" max="150" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Radius Twist (Pronation)</span>
+                                <span class="control-val" id="valLeftForearmTwist">85°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftForearmTwist" min="0" max="180" value="85">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Hand Gesture</span>
+                            </div>
+                            <select class="form-select" id="selectLeftHandGesture" style="width: 100%; background: #1a1a24; color: #eee; border: 1px solid #3d3d52; padding: 6px 10px; border-radius: 6px; margin-top: 4px; font-size: 13px;">
+                                <option value="auto">✨ AI Tracking (21-Point)</option>
+                                <option value="point">Point</option>
+                                <option value="peace">Peace / Victory</option>
+                                <option value="thumbsUp">Thumbs Up</option>
+                                <option value="ok">OK Sign</option>
+                                <option value="relaxed">Relaxed</option>
+                                <option value="fist">Fist</option>
+                                <option value="open">Open Palm</option>
+                            </select>
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Group 5: Right Leg & Foot -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Right Leg &amp; Foot</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Hip Pitch</span>
+                                <span class="control-val" id="valRightHipPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightHipPitch" min="-70" max="90" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Hip Roll</span>
+                                <span class="control-val" id="valRightHipRoll">-5°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightHipRoll" min="-65" max="35" value="-5">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Knee Flex</span>
+                                <span class="control-val" id="valRightKneeFlex">5°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightKneeFlex" min="0" max="135" value="5">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Ankle Pitch</span>
+                                <span class="control-val" id="valRightAnklePitch">-2°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightAnklePitch" min="-45" max="75" value="-2">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Ankle Yaw</span>
+                                <span class="control-val" id="valRightAnkleYaw">-7°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightAnkleYaw" min="-75" max="75" value="-7">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Right Ankle Roll</span>
+                                <span class="control-val" id="valRightAnkleRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderRightAnkleRoll" min="-40" max="40" value="0">
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Group 6: Left Leg & Foot -->
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Left Leg &amp; Foot</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Hip Pitch</span>
+                                <span class="control-val" id="valLeftHipPitch">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftHipPitch" min="-70" max="90" value="0">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Hip Roll</span>
+                                <span class="control-val" id="valLeftHipRoll">5°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftHipRoll" min="-35" max="65" value="5">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Knee Flex</span>
+                                <span class="control-val" id="valLeftKneeFlex">5°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftKneeFlex" min="0" max="135" value="5">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Ankle Pitch</span>
+                                <span class="control-val" id="valLeftAnklePitch">-2°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftAnklePitch" min="-45" max="75" value="-2">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Ankle Yaw</span>
+                                <span class="control-val" id="valLeftAnkleYaw">7°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftAnkleYaw" min="-75" max="75" value="7">
+                        </div>
+
+                        <div class="control-row">
+                            <div class="control-label-wrap">
+                                <span>Left Ankle Roll</span>
+                                <span class="control-val" id="valLeftAnkleRoll">0°</span>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderLeftAnkleRoll" min="-40" max="40" value="0">
+                        </div>
+                    </div>
+                </details>
+            </div>
+
+            <!-- 4. Other (Advanced Settings) -->
+            <div class="panel-section">
+                <div class="panel-title">
+                    <span>4. Other</span>
+                </div>
+
+                <details class="pose-accordion">
+                    <summary class="pose-accordion-header">
+                        <span class="pose-accordion-title">Advanced</span>
+                    </summary>
+                    <div class="pose-accordion-body">
+                        <!-- Skeletal Dimorphism Toggle -->
+                        <div class="control-row" style="margin-bottom: 10px;">
+                            <div class="control-label-wrap">
+                                <span>Skeletal Dimorphism</span>
+                                <span class="control-val" id="valGenderBadge" style="color: #6ee7b7; font-weight: 600;">♀ Female (Auto)</span>
+                            </div>
+                            <div class="gender-buttons">
+                                <button class="btn btn-sm active" id="btnGenderAuto" title="Auto-detect from image proportions">⚖ Auto</button>
+                                <button class="btn btn-sm" id="btnGenderFemale" title="Female skeleton: slender long bones, narrower thorax, wider pelvis">♀ Female</button>
+                                <button class="btn btn-sm" id="btnGenderMale" title="Male skeleton: thicker long bones, broader thorax, taller pelvis">♂ Male</button>
+                            </div>
+                        </div>
+
+                        <!-- Head-to-Body Ratio -->
+                        <div class="control-row" style="margin-bottom: 12px;">
+                            <div class="control-label-wrap">
+                                <span>Head-to-Body Ratio</span>
+                                <span class="control-val" id="valHeadRatio">7.1 Heads (Standard)</span>
+                            </div>
+                            <div class="gender-buttons" style="margin-top: 4px; margin-bottom: 8px;">
+                                <button class="btn btn-sm" id="btnRatioAsian" title="Average everyday proportion (~7.0 heads)">Average (~7.0)</button>
+                                <button class="btn btn-sm" id="btnRatioModel" title="Slender fashion model (~7.5 heads)">Model (~7.5)</button>
+                                <button class="btn btn-sm" id="btnRatioClassic" title="Classical sculpture ideal (~8.0 heads)">Classical (~8.0)</button>
+                            </div>
+                            <input type="range" class="range-slider" id="sliderHeadRatio" min="6.5" max="8.5" step="0.1" value="7.1">
+                        </div>
+
+                        <!-- Stance Orientation -->
+                        <div class="control-row" style="margin-bottom: 12px;">
+                            <div class="control-label-wrap">
+                                <span>Stance Mode</span>
+                                <span class="control-val" id="valStanceBadge" style="color: #6ee7b7; font-weight: 600;">🧍 Front</span>
+                            </div>
+                            <div class="gender-buttons">
+                                <button class="btn btn-sm active" id="btnStanceFront" title="Standard front-facing view">🧍 Front</button>
+                                <button class="btn btn-sm" id="btnStanceBack" title="180° pure back view">🔄 Back (180°)</button>
+                                <button class="btn btn-sm" id="btnStanceOverShoulder" title="Back view with head turned over shoulder">👀 Over Shoulder</button>
+                            </div>
+                        </div>
+
+                        <!-- Auto Ground Snap & Floor Grid -->
+                        <div class="toggle-row">
+                            <span>Auto Ground Snap</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggleGroundSnap" checked>
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="toggle-row" style="margin-bottom: 6px;">
+                            <span>Floor Grid</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggleFloorGrid" checked>
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                </details>
+            </div>
+        </aside>
+    </div>
+
+    <!-- Application Entry -->
+    <script type="module" src="app.js?v=17.1"></script>
+</body>
+</html>

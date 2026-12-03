@@ -459,6 +459,8 @@ export class HierarchicalArmSolver {
                 let minZLimit = isGroundSupport ? -0.75 : -0.38;
                 if (isFrontOfPelvis) {
                     minZLimit = 0.16;
+                } else if (!isProfileStance && !isBackStance && armDepthPrior !== 'behind_back' && uArm.y > 0.05) {
+                    minZLimit = Math.max(minZLimit, -0.08);
                 } else if (!isProfileStance && !isBackStance && uArm.y < -0.20 && mpDz >= -0.10) {
                     minZLimit = 0.08;
                 }

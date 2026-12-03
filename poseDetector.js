@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ConfidenceEvaluator, ThoracoPelvicCoupler, HierarchicalArmSolver } from './kinematicSolver.js?v=9.0';
+import { ConfidenceEvaluator, ThoracoPelvicCoupler, HierarchicalArmSolver } from './kinematicSolver.js?v=9.1';
 import { VisionSemanticClassifier } from './visionClassifier.js?v=9.0';
 
 /**
@@ -2000,16 +2000,16 @@ export class TorsoPoseEstimator {
             leftHipRoll: this._clamp(leftHipRoll, -0.45, 0.75),
             leftHipYaw: this._clamp(leftHipYaw, -0.75, 0.75),
             leftKneeFlex: this._clamp(leftKneeFlex, 0, 2.68),
-            leftAnklePitch: this._clamp(leftAnklePitch, -0.50, 0.75),
-            leftAnkleYaw: this._clamp(leftAnkleYaw, -0.60, 0.60),
-            leftAnkleRoll: this._clamp(leftAnkleRoll, -0.25, 0.25),
+            leftAnklePitch: this._clamp(leftAnklePitch, -0.38, 0.58),
+            leftAnkleYaw: this._clamp(leftAnkleYaw, -0.36, 0.36),
+            leftAnkleRoll: this._clamp(leftAnkleRoll, -0.20, 0.20),
             rightHipPitch: this._clamp(rightHipPitch, -2.10, 0.95),
             rightHipRoll: this._clamp(rightHipRoll, -0.75, 0.45),
             rightHipYaw: this._clamp(rightHipYaw, -0.75, 0.75),
             rightKneeFlex: this._clamp(rightKneeFlex, 0, 2.68),
-            rightAnklePitch: this._clamp(rightAnklePitch, -0.50, 0.75),
-            rightAnkleYaw: this._clamp(rightAnkleYaw, -0.60, 0.60),
-            rightAnkleRoll: this._clamp(rightAnkleRoll, -0.25, 0.25),
+            rightAnklePitch: this._clamp(rightAnklePitch, -0.38, 0.58),
+            rightAnkleYaw: this._clamp(rightAnkleYaw, -0.36, 0.36),
+            rightAnkleRoll: this._clamp(rightAnkleRoll, -0.20, 0.20),
             landmarks2D: {
                 leftShoulder, rightShoulder,
                 leftElbow, rightElbow,
@@ -2340,9 +2340,9 @@ export class TorsoPoseEstimator {
             roll: this._clamp(euler.z, side === 'left' ? -0.45 : -0.75, side === 'left' ? 0.75 : 0.45),
             yaw: this._clamp(euler.y, -0.75, 0.75),
             kneeFlex: this._clamp(flex, 0.02, 2.68),
-            anklePitch: this._clamp(anklePitch, -0.50, 0.75),
-            ankleYaw: this._clamp(ankleYaw, -0.60, 0.60),
-            ankleRoll: this._clamp(ankleRoll, -0.25, 0.25)
+            anklePitch: this._clamp(anklePitch, -0.38, 0.58),
+            ankleYaw: this._clamp(ankleYaw, -0.36, 0.36),
+            ankleRoll: this._clamp(ankleRoll, -0.20, 0.20)
         };
     }
 

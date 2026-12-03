@@ -4,11 +4,12 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { AnatomicalTorso } from './anatomy.js?v=11.3';
-import { TorsoPoseEstimator } from './poseDetector.js?v=9.2';
+import { AnatomicalTorso } from './anatomy.js?v=36.0';
+import { TorsoPoseEstimator } from './poseDetector.js?v=9.3';
 
 class App {
     constructor() {
+        window.__anatopose = this;
         this.canvas = document.getElementById('canvas3d');
         this.viewportArea = document.getElementById('viewportArea');
         this.referenceImage = document.getElementById('referenceImage');
@@ -17,6 +18,13 @@ class App {
         this.btnToggle2D = document.getElementById('btnToggle2DLandmarks');
         this.statusText = document.getElementById('statusText');
         this.statusPill = document.getElementById('statusPill');
+        this.atlasOverlay = document.getElementById('atlasLoadingOverlay');
+        this.atlasStatusLabel = document.getElementById('atlasStatusLabel');
+        this._atlasLoaderToken = 0;
+        this._atlasShowTime = 0;
+        this.canvasTheme = 'warm';
+        this._toastTimer = null;
+        this._toastUndoHandler = null;
 
         this.show2DLandmarks = true;
         this.lastLandmarks2D = null;
@@ -26,9 +34,10 @@ class App {
         this.genderMode = 'auto';
         this.currentGender = 'female';
 
-        // 肌肉點擊模式 (true: 點擊直接剝除露出底下結構 | false: 點擊高光顯示英文名稱)
-        this.musclePeelMode = true;
-        this._peelToastTimer = null;
+        // 單一部位檢視狀態 (點擊骨骼、肌肉或結締組織開啟檢視浮窗含 Hide / Fade)
+        this.hiddenPartsHistory = [];
+        this.selectedPart = null;
+        this.partFadeOpen = false;
 
         // 人體面向狀態 ('front' | 'back' | 'over_shoulder')
         this.currentStance = 'front';
@@ -83,8 +92,19 @@ class App {
             rightAnkleRoll: 0
         };
         this.aiPoseBackup = { ...this.currentPose };
+        this._poseRafId = null;
+        this._initialLoadToken = this._showAtlasLoader('Loading 3D anatomical models...');
 
-        this._initThree();
+        try {
+            this._initThree();
+        } catch (err) {
+            console.error('[ATLAS] Failed to initialize WebGL:', err);
+            if (this.atlasStatusLabel) {
+                this.atlasStatusLabel.textContent = 'WebGL unavailable — please restart browser or enable hardware acceleration';
+            }
+            return;
+        }
+
         this._initAnatomy();
         this._initPoseEstimator();
         this._initUI();
@@ -128,71 +148,264 @@ class App {
         this.controls.enableZoom = true;
         this.controls.zoomSpeed = 1.0;
 
-        const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
-        this.scene.add(ambientLight);
+        this.ambientLight = new THREE.AmbientLight(0xffffff, 0.62);
+        this.scene.add(this.ambientLight);
 
         // 主光
-        const keyLight = new THREE.DirectionalLight(0xfff5ea, 1.3);
-        keyLight.position.set(16, 25, 22);
-        keyLight.castShadow = true;
-        keyLight.shadow.mapSize.width = 2048;
-        keyLight.shadow.mapSize.height = 2048;
-        this.scene.add(keyLight);
+        this.keyLight = new THREE.DirectionalLight(0xfff5ea, 1.38);
+        this.keyLight.position.set(16, 25, 22);
+        this.keyLight.castShadow = true;
+        this.keyLight.shadow.mapSize.width = 2048;
+        this.keyLight.shadow.mapSize.height = 2048;
+        this.keyLight.shadow.camera.left = -36;
+        this.keyLight.shadow.camera.right = 36;
+        this.keyLight.shadow.camera.top = 36;
+        this.keyLight.shadow.camera.bottom = -36;
+        this.keyLight.shadow.camera.near = 1;
+        this.keyLight.shadow.camera.far = 120;
+        this.keyLight.shadow.bias = -0.0005;
+        this.scene.add(this.keyLight);
 
         // 輪廓光 (背光強調肩胛岡與棘突)
-        const rimLight = new THREE.DirectionalLight(0x90b0e0, 0.85);
-        rimLight.position.set(-16, 18, -16);
-        this.scene.add(rimLight);
+        this.rimLight = new THREE.DirectionalLight(0x88a2c8, 0.90);
+        this.rimLight.position.set(-16, 18, -16);
+        this.scene.add(this.rimLight);
 
         // 輔光
-        const fillLight = new THREE.DirectionalLight(0xffffff, 0.35);
-        fillLight.position.set(0, -10, 15);
-        this.scene.add(fillLight);
+        this.fillLight = new THREE.DirectionalLight(0xffffff, 0.28);
+        this.fillLight.position.set(0, -10, 15);
+        this.scene.add(this.fillLight);
 
         // 1. 地面陰影接收面 (位置設定於腳掌接地基準面 Y = -25.5)
         const groundGeo = new THREE.PlaneGeometry(160, 160);
-        const groundMat = new THREE.ShadowMaterial({ opacity: 0.30 });
-        this.groundMesh = new THREE.Mesh(groundGeo, groundMat);
+        this.groundMat = new THREE.ShadowMaterial({ opacity: 0.11 });
+        this.groundMesh = new THREE.Mesh(groundGeo, this.groundMat);
         this.groundMesh.rotation.x = -Math.PI / 2;
         this.groundMesh.position.y = -25.5;
         this.groundMesh.receiveShadow = true;
         this.scene.add(this.groundMesh);
 
         // 2. 藝用美學地面空間網格 (Floor Spatial Grid)
-        this.floorGrid = new THREE.GridHelper(80, 40, 0x5a6880, 0x252a35);
+        this.floorGrid = null;
+        this._rebuildFloorGrid(false);
+    }
+
+    _rebuildFloorGrid(isDark) {
+        const wasVisible = this.floorGrid
+            ? this.floorGrid.visible
+            : (document.getElementById('toggleFloorGrid')?.checked ?? true);
+        if (this.floorGrid) {
+            this.scene.remove(this.floorGrid);
+            this.floorGrid.geometry?.dispose();
+            if (Array.isArray(this.floorGrid.material)) {
+                this.floorGrid.material.forEach((m) => m.dispose());
+            } else {
+                this.floorGrid.material?.dispose();
+            }
+            this.floorGrid = null;
+        }
+        const cCenter = isDark ? 0x5a6880 : 0xbab2a6;
+        const cGrid = isDark ? 0x252a35 : 0xdcd6cc;
+        this.floorGrid = new THREE.GridHelper(80, 40, cCenter, cGrid);
         this.floorGrid.position.y = -25.5;
-        this.floorGrid.material.opacity = 0.40;
+        this.floorGrid.material.opacity = isDark ? 0.40 : 0.55;
         this.floorGrid.material.transparent = true;
+        this.floorGrid.visible = wasVisible;
         this.scene.add(this.floorGrid);
     }
 
-    _initAnatomy() {
-        if (this.statusText) {
-            this.statusText.textContent = "載入開源醫學級 206 塊 3D 骨骼模型中...";
+    _setCanvasTheme(mode) {
+        const isDark = mode === 'dark';
+        this.canvasTheme = isDark ? 'dark' : 'warm';
+        const viewportPanel = document.getElementById('viewportPanel');
+        const btnTheme = document.getElementById('btnToggleCanvasTheme');
+        const iconMoon = document.getElementById('iconThemeMoon');
+        const iconSun = document.getElementById('iconThemeSun');
+
+        viewportPanel?.classList.toggle('canvas-dark', isDark);
+        btnTheme?.setAttribute('aria-pressed', String(isDark));
+        if (iconMoon) iconMoon.style.display = isDark ? 'none' : 'block';
+        if (iconSun) iconSun.style.display = isDark ? 'block' : 'none';
+        if (btnTheme) {
+            btnTheme.title = isDark
+                ? 'Switch to Warm Studio backdrop'
+                : 'Switch to Dark Charcoal backdrop';
         }
-        this.anatomicalTorso = new AnatomicalTorso(() => {
-            if (this.statusText && this.statusText.textContent.includes("載入開源醫學")) {
-                this.statusText.textContent = "✅ 醫學級 206 塊 3D 骨骼模型已就緒，請上傳人體模特兒圖片";
+
+        if (this.ambientLight) this.ambientLight.intensity = isDark ? 0.70 : 0.62;
+        if (this.keyLight) this.keyLight.intensity = isDark ? 1.30 : 1.38;
+        if (this.rimLight) {
+            this.rimLight.color.setHex(isDark ? 0x90b0e0 : 0x88a2c8);
+            this.rimLight.intensity = isDark ? 0.85 : 0.90;
+        }
+        if (this.fillLight) this.fillLight.intensity = isDark ? 0.35 : 0.28;
+        if (this.groundMat) this.groundMat.opacity = isDark ? 0.30 : 0.11;
+
+        this._rebuildFloorGrid(isDark);
+    }
+
+    _initAnatomy() {
+        const ready = { skeleton: false, muscles: false, connective: false };
+        let finalized = false;
+        const finishInitialLoad = () => {
+            if (finalized) return;
+            finalized = true;
+            clearTimeout(fallbackTimer);
+            this._finishAtlasLoader(this._initialLoadToken);
+        };
+        const checkAllReady = () => {
+            if (ready.skeleton && ready.muscles && ready.connective) {
+                finishInitialLoad();
+            } else if (ready.skeleton) {
+                this._setAtlasLoaderStatus(this._initialLoadToken, 'Loading muscle & connective layers...');
             }
+        };
+        const fallbackTimer = setTimeout(finishInitialLoad, 15000);
+
+        this.anatomicalTorso = new AnatomicalTorso(() => {
+            ready.skeleton = true;
             this._fitCameraToSkeleton('front');
+            checkAllReady();
         });
-        this.anatomicalTorso.muscleSystem?.onLoaded(() => {
-            this._updateMuscleCounterUI();
+        this.anatomicalTorso.readyPromise?.catch(() => {
+            ready.skeleton = true;
+            checkAllReady();
         });
+
+        const ms = this.anatomicalTorso.muscleSystem;
+        if (ms) {
+            ms.onLoaded(() => {
+                ready.muscles = true;
+                this._updateMuscleCounterUI();
+                checkAllReady();
+            });
+            ms.readyPromise?.catch(() => {
+                ready.muscles = true;
+                checkAllReady();
+            });
+        } else {
+            ready.muscles = true;
+        }
+
+        const cs = this.anatomicalTorso.connectiveSystem;
+        if (cs) {
+            cs.onLoaded(() => {
+                ready.connective = true;
+                this._updateConnectiveCounterUI();
+                checkAllReady();
+            });
+            cs.readyPromise?.catch(() => {
+                ready.connective = true;
+                checkAllReady();
+            });
+        } else {
+            ready.connective = true;
+        }
+
+        checkAllReady();
         this.scene.add(this.anatomicalTorso.rootGroup);
         this._initBonePicker();
     }
 
     /**
-     * 初始化 3D 骨骼滑鼠點擊射線檢測 (206 Bones Raycast Picker)
-     * 點擊任一骨頭時高光該骨骼並顯示其英文解剖名稱 (English Bone Name)
+     * 初始化 3D 部位滑鼠點擊射線檢測 (骨骼 / 肌肉 / 結締組織統一浮動檢視卡片)
      */
     _initBonePicker() {
         this.raycaster = new THREE.Raycaster();
         this.pointerNDC = new THREE.Vector2();
-        this.boneTooltip = document.getElementById('boneNameTooltip');
+        this.partCard = document.getElementById('partInspectorCard');
+        this.partCardTitle = document.getElementById('partCardTitle');
+        this.partCardMeta = document.getElementById('partCardMeta');
+        this.btnPartCardClose = document.getElementById('btnPartCardClose');
+        this.btnPartHide = document.getElementById('btnPartHide');
+        this.btnPartFade = document.getElementById('btnPartFade');
+        this.partFadeRow = document.getElementById('partFadeRow');
+        this.sliderPartOpacity = document.getElementById('sliderPartOpacity');
+        this.valPartOpacity = document.getElementById('valPartOpacity');
+        this.btnPartOpacityReset = document.getElementById('btnPartOpacityReset');
         this.selectedBoneAnchorLocal = null;
         this.selectedBoneMesh = null;
+        this.partCardUserPos = null;
+
+        if (this.partCard) {
+            for (const evt of ['pointerdown', 'click', 'wheel']) {
+                this.partCard.addEventListener(evt, (e) => e.stopPropagation());
+            }
+
+            const dragHandle = this.partCard.querySelector('.part-card-header');
+            dragHandle?.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0 || e.target.closest('button, input')) return;
+                e.preventDefault();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const initLeft = parseFloat(this.partCard.style.left) || this.partCard.offsetLeft || 0;
+                const initTop = parseFloat(this.partCard.style.top) || this.partCard.offsetTop || 0;
+                this.partCard.classList.add('dragging');
+
+                const onUp = () => {
+                    this.partCard.classList.remove('dragging');
+                    window.removeEventListener('pointermove', onMove, true);
+                    window.removeEventListener('pointerup', onUp, true);
+                    window.removeEventListener('pointercancel', onUp, true);
+                    window.removeEventListener('mouseup', onUp, true);
+                };
+
+                const onMove = (ev) => {
+                    if (ev.buttons === 0) {
+                        onUp();
+                        return;
+                    }
+                    const width = this.viewportArea.clientWidth;
+                    const height = this.viewportArea.clientHeight;
+                    const cardW = this.partCard.offsetWidth || 225;
+                    const cardH = this.partCard.offsetHeight || 88;
+                    const nextLeft = Math.max(8, Math.min(width - cardW - 8, initLeft + (ev.clientX - startX)));
+                    const nextTop = Math.max(8, Math.min(height - cardH - 8, initTop + (ev.clientY - startY)));
+                    this.partCardUserPos = { left: nextLeft, top: nextTop };
+                    this.partCard.style.left = `${nextLeft}px`;
+                    this.partCard.style.top = `${nextTop}px`;
+                };
+
+                window.addEventListener('pointermove', onMove, true);
+                window.addEventListener('pointerup', onUp, true);
+                window.addEventListener('pointercancel', onUp, true);
+                window.addEventListener('mouseup', onUp, true);
+            });
+        }
+
+        this.btnPartCardClose?.addEventListener('click', () => {
+            this._clearPartSelection();
+        });
+
+        this.btnPartHide?.addEventListener('click', () => {
+            if (this.selectedPart) {
+                this._hidePart(this.selectedPart);
+            }
+        });
+
+        this.btnPartFade?.addEventListener('click', () => {
+            this.partFadeOpen = !this.partFadeOpen;
+            this._syncPartFadeRowUI();
+            this._updateBoneTooltipPosition();
+        });
+
+        this.sliderPartOpacity?.addEventListener('input', (e) => {
+            if (!this.selectedPart) return;
+            const pct = parseInt(e.target.value, 10);
+            if (this.valPartOpacity) this.valPartOpacity.textContent = `${pct}%`;
+            this._syncRangeVisual(e.target);
+            this._setPartOpacity(this.selectedPart, pct / 100);
+        });
+
+        this.btnPartOpacityReset?.addEventListener('click', () => {
+            if (!this.selectedPart) return;
+            this._setPartOpacity(this.selectedPart, 1.0);
+            if (this.sliderPartOpacity) {
+                this.sliderPartOpacity.value = '100';
+                this._syncRangeVisual(this.sliderPartOpacity);
+            }
+            if (this.valPartOpacity) this.valPartOpacity.textContent = '100%';
+        });
 
         let downX = 0;
         let downY = 0;
@@ -215,6 +428,8 @@ class App {
             this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
             this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
+            this.anatomicalTorso.muscleSystem?.ensureRaycastBounds();
+            this.anatomicalTorso.connectiveSystem?.ensureRaycastBounds();
             this.raycaster.setFromCamera(this.pointerNDC, this.camera);
             const hits = this.raycaster.intersectObject(this.anatomicalTorso.rootGroup, true);
 
@@ -222,7 +437,6 @@ class App {
             for (const hit of hits) {
                 if (!hit.object || !hit.object.isMesh) continue;
                 if (hit.object.userData.isCavityHole) continue;
-                // 確保該網格及其所有父層級皆處於可見狀態
                 let vis = true;
                 let curr = hit.object;
                 while (curr) {
@@ -232,83 +446,196 @@ class App {
                     }
                     curr = curr.parent;
                 }
-                if (vis && (hit.object.userData.muscleId || hit.object.userData.boneName)) {
+                const ud = hit.object.userData;
+                if (vis && (ud.muscleId || ud.connectiveId || ud.boneName)) {
                     pickedHit = hit;
                     break;
                 }
             }
 
-            if (pickedHit && pickedHit.object.userData.muscleId) {
-                const muscleId = pickedHit.object.userData.muscleId;
-                const muscleName = pickedHit.object.userData.muscleName;
-                const ms = this.anatomicalTorso.muscleSystem;
-
-                this.anatomicalTorso.selectBoneByName(null);
-
-                if (this.musclePeelMode && ms) {
-                    ms.peelMuscle(muscleId);
-                    this.selectedBoneMesh = null;
-                    this.selectedBoneAnchorLocal = null;
-                    this._updateMuscleCounterUI();
-
-                    if (this.boneTooltip) {
-                        clearTimeout(this._peelToastTimer);
-                        const clickX = Math.max(70, Math.min(rect.width - 70, e.clientX - rect.left));
-                        const clickY = Math.max(42, Math.min(rect.height - 20, e.clientY - rect.top));
-                        this.boneTooltip.textContent = muscleName;
-                        this.boneTooltip.style.left = `${clickX}px`;
-                        this.boneTooltip.style.top = `${clickY}px`;
-                        this.boneTooltip.style.display = 'block';
-                        this._peelToastTimer = setTimeout(() => {
-                            if (!this.selectedBoneMesh && this.boneTooltip) {
-                                this.boneTooltip.style.display = 'none';
-                            }
-                        }, 1600);
-                    }
-                } else if (ms) {
-                    clearTimeout(this._peelToastTimer);
-                    ms.selectMuscleById(muscleId);
-                    this.selectedBoneMesh = pickedHit.object;
-                    this.selectedBoneAnchorLocal = pickedHit.object.worldToLocal(pickedHit.point.clone());
-
-                    if (this.boneTooltip) {
-                        this.boneTooltip.textContent = muscleName;
-                        this.boneTooltip.style.display = 'block';
-                        this._updateBoneTooltipPosition();
-                    }
-                }
-            } else if (pickedHit) {
-                clearTimeout(this._peelToastTimer);
-                if (this.anatomicalTorso.muscleSystem) {
-                    this.anatomicalTorso.muscleSystem.selectMuscleById(null);
-                }
-                const boneName = pickedHit.object.userData.boneName;
-                this.anatomicalTorso.selectBoneByName(boneName);
-                this.selectedBoneMesh = pickedHit.object;
-                this.selectedBoneAnchorLocal = pickedHit.object.worldToLocal(pickedHit.point.clone());
-
-                if (this.boneTooltip) {
-                    this.boneTooltip.textContent = boneName;
-                    this.boneTooltip.style.display = 'block';
-                    this._updateBoneTooltipPosition();
-                }
-            } else {
-                clearTimeout(this._peelToastTimer);
-                this.anatomicalTorso.selectBoneByName(null);
-                if (this.anatomicalTorso.muscleSystem) {
-                    this.anatomicalTorso.muscleSystem.selectMuscleById(null);
-                }
-                this.selectedBoneMesh = null;
-                this.selectedBoneAnchorLocal = null;
-                if (this.boneTooltip) {
-                    this.boneTooltip.style.display = 'none';
-                }
+            if (!pickedHit) {
+                this._clearPartSelection();
+                return;
             }
+
+            const part = this._describeHitPart(pickedHit.object);
+            if (!part) {
+                this._clearPartSelection();
+                return;
+            }
+
+            this._selectPart(part, pickedHit.object, pickedHit.point);
         });
     }
 
+    _describeHitPart(mesh) {
+        const ud = mesh?.userData || {};
+        if (ud.muscleId) {
+            const layerLabel = ud.muscleLayer === 'deep' ? 'Deep' : 'Superficial';
+            return {
+                kind: 'muscle',
+                id: ud.muscleId,
+                name: ud.muscleName || ud.muscleId,
+                meta: `Muscle · ${layerLabel}`
+            };
+        }
+        if (ud.connectiveId) {
+            return {
+                kind: 'connective',
+                id: ud.connectiveId,
+                name: ud.connectiveName || ud.connectiveId,
+                meta: ud.connectiveCategory || 'Connective Tissue'
+            };
+        }
+        if (ud.boneName) {
+            return {
+                kind: 'bone',
+                id: ud.boneName,
+                name: ud.boneName,
+                meta: 'Bone'
+            };
+        }
+        return null;
+    }
+
+    _selectPart(part, hitMesh, hitPoint) {
+        const ms = this.anatomicalTorso.muscleSystem;
+        const cs = this.anatomicalTorso.connectiveSystem;
+
+        this.anatomicalTorso.selectBoneByName(part.kind === 'bone' ? part.id : null);
+        ms?.selectMuscleById(part.kind === 'muscle' ? part.id : null);
+        cs?.selectById(part.kind === 'connective' ? part.id : null);
+
+        this.selectedPart = part;
+        this.selectedBoneMesh = hitMesh;
+        this.selectedBoneAnchorLocal = hitMesh.worldToLocal(hitPoint.clone());
+        this.partFadeOpen = false;
+        this.partCardUserPos = null;
+
+        if (this.partCardTitle) this.partCardTitle.textContent = String(part.name || '').replace(/\s*\((Left|Right)\)\s*$/i, '');
+        if (this.partCardMeta) this.partCardMeta.textContent = part.meta;
+
+        const pct = Math.round(this._getPartOpacity(part) * 100);
+        if (this.sliderPartOpacity) {
+            this.sliderPartOpacity.value = String(pct);
+            this._syncRangeVisual(this.sliderPartOpacity);
+        }
+        if (this.valPartOpacity) this.valPartOpacity.textContent = `${pct}%`;
+
+        this._syncPartFadeRowUI();
+        if (this.partCard) {
+            this.partCard.style.display = 'block';
+            this._updateBoneTooltipPosition();
+        }
+    }
+
+    _clearPartSelection() {
+        this.anatomicalTorso?.selectBoneByName(null);
+        this.anatomicalTorso?.muscleSystem?.selectMuscleById(null);
+        this.anatomicalTorso?.connectiveSystem?.selectById(null);
+        this.selectedPart = null;
+        this.selectedBoneMesh = null;
+        this.selectedBoneAnchorLocal = null;
+        this.partFadeOpen = false;
+        this.partCardUserPos = null;
+        this._syncPartFadeRowUI();
+        if (this.partCard) {
+            this.partCard.style.display = 'none';
+        }
+    }
+
+    _syncPartFadeRowUI() {
+        if (this.partFadeRow) {
+            this.partFadeRow.style.display = this.partFadeOpen ? 'block' : 'none';
+        }
+        this.btnPartFade?.classList.toggle('active', this.partFadeOpen);
+    }
+
+    _setPartOpacity(part, opacity) {
+        if (!part) return;
+        if (part.kind === 'muscle') {
+            this.anatomicalTorso.muscleSystem?.setMuscleOpacity(part.id, opacity);
+        } else if (part.kind === 'connective') {
+            this.anatomicalTorso.connectiveSystem?.setPartOpacity(part.id, opacity);
+        } else if (part.kind === 'bone') {
+            this.anatomicalTorso.setBoneOpacity(part.id, opacity);
+        }
+    }
+
+    _getPartOpacity(part) {
+        if (!part) return 1.0;
+        if (part.kind === 'muscle') {
+            return this.anatomicalTorso.muscleSystem?.getMuscleOpacity(part.id) ?? 1.0;
+        }
+        if (part.kind === 'connective') {
+            return this.anatomicalTorso.connectiveSystem?.getPartOpacity(part.id) ?? 0.92;
+        }
+        return this.anatomicalTorso.getBoneOpacity(part.id);
+    }
+
+    _hidePart(part) {
+        if (!part) return;
+        let hiddenOk = false;
+        if (part.kind === 'muscle') {
+            const ms = this.anatomicalTorso.muscleSystem;
+            if (ms?.peelMuscle(part.id)) {
+                hiddenOk = true;
+                this._updateMuscleCounterUI();
+            }
+        } else if (part.kind === 'connective') {
+            const cs = this.anatomicalTorso.connectiveSystem;
+            if (cs?.hideById(part.id)) {
+                hiddenOk = true;
+                this._updateConnectiveCounterUI();
+            }
+        } else if (part.kind === 'bone') {
+            if (this.anatomicalTorso.setBoneHidden(part.id, true)) {
+                hiddenOk = true;
+            }
+        }
+        if (hiddenOk) {
+            this.hiddenPartsHistory.push({ kind: part.kind, id: part.id, name: part.name });
+            const cleanName = String(part.name || '').replace(/\s*\((Left|Right)\)\s*$/i, '');
+            this._showToast(`Hidden · ${cleanName}`, () => this._undoLastHiddenPart());
+        }
+        if (this.selectedPart && this.selectedPart.kind === part.kind && this.selectedPart.id === part.id) {
+            this._clearPartSelection();
+        }
+    }
+
+    _undoLastHiddenPart() {
+        const ms = this.anatomicalTorso.muscleSystem;
+        const cs = this.anatomicalTorso.connectiveSystem;
+        while (this.hiddenPartsHistory.length > 0) {
+            const item = this.hiddenPartsHistory.pop();
+            if (item.kind === 'muscle') {
+                const entry = ms?.muscleById?.get(item.id);
+                if (entry && entry.peeled) {
+                    ms.showMuscle(item.id);
+                    this._updateMuscleCounterUI();
+                    return item.name;
+                }
+            } else if (item.kind === 'connective') {
+                const entry = cs?.partById?.get(item.id);
+                if (entry && entry.hidden) {
+                    cs.showById(item.id);
+                    this._updateConnectiveCounterUI();
+                    return item.name;
+                }
+            } else if (item.kind === 'bone') {
+                if (this.anatomicalTorso.hiddenBones?.has(item.id)) {
+                    this.anatomicalTorso.setBoneHidden(item.id, false);
+                    return item.name;
+                }
+            }
+        }
+        const fallback = ms?.undoPeel();
+        this._updateMuscleCounterUI();
+        return fallback;
+    }
+
     _updateBoneTooltipPosition() {
-        if (!this.boneTooltip || this.boneTooltip.style.display === 'none') return;
+        if (!this.partCard || this.partCard.style.display === 'none') return;
         if (!this.selectedBoneMesh || !this.selectedBoneAnchorLocal) return;
 
         // 若選中的是骨骼網格但節點已被重建，自動重新綁定最新網格節點
@@ -321,30 +648,45 @@ class App {
             });
         }
 
-        // 若該部位被右側開關隱藏，自動隱藏標籤
+        // 若該部位被右側開關或 Hide 隱藏，自動隱藏浮窗
         let curr = this.selectedBoneMesh;
         while (curr) {
             if (curr.visible === false) {
-                this.boneTooltip.style.display = 'none';
+                this.partCard.style.display = 'none';
                 return;
             }
             curr = curr.parent;
+        }
+
+        const width = this.viewportArea.clientWidth;
+        const height = this.viewportArea.clientHeight;
+        const cardW = this.partCard.offsetWidth || 225;
+        const cardH = this.partCard.offsetHeight || 88;
+
+        if (this.partCardUserPos) {
+            const clampedX = Math.max(8, Math.min(width - cardW - 8, this.partCardUserPos.left));
+            const clampedY = Math.max(8, Math.min(height - cardH - 8, this.partCardUserPos.top));
+            this.partCard.style.left = `${clampedX}px`;
+            this.partCard.style.top = `${clampedY}px`;
+            return;
         }
 
         const worldPt = this.selectedBoneAnchorLocal.clone();
         this.selectedBoneMesh.localToWorld(worldPt);
         worldPt.project(this.camera);
 
-        const width = this.viewportArea.clientWidth;
-        const height = this.viewportArea.clientHeight;
         const screenX = (worldPt.x * 0.5 + 0.5) * width;
         const screenY = (-worldPt.y * 0.5 + 0.5) * height;
 
-        const clampedX = Math.max(70, Math.min(width - 70, screenX));
-        const clampedY = Math.max(42, Math.min(height - 20, screenY));
+        const preferRight = (screenX + 18 + cardW <= width - 12);
+        const rawLeft = preferRight ? (screenX + 18) : (screenX - cardW - 18);
+        const rawTop = screenY - cardH * 0.45;
 
-        this.boneTooltip.style.left = `${clampedX}px`;
-        this.boneTooltip.style.top = `${clampedY}px`;
+        const clampedX = Math.max(12, Math.min(width - cardW - 12, rawLeft));
+        const clampedY = Math.max(12, Math.min(height - cardH - 12, rawTop));
+
+        this.partCard.style.left = `${clampedX}px`;
+        this.partCard.style.top = `${clampedY}px`;
     }
 
     _initPoseEstimator() {
@@ -361,97 +703,206 @@ class App {
         });
 
         const dropZone = document.getElementById('dropZone');
-        dropZone.addEventListener('click', () => fileInput.click());
-        dropZone.addEventListener('dragover', (e) => {
+        dropZone?.addEventListener('click', () => fileInput.click());
+        dropZone?.addEventListener('dragover', (e) => {
             e.preventDefault();
-            dropZone.style.borderColor = 'var(--accent)';
+            dropZone.classList.add('is-dragover');
         });
-        dropZone.addEventListener('dragleave', () => {
-            dropZone.style.borderColor = '#3a3c48';
+        dropZone?.addEventListener('dragleave', () => {
+            dropZone.classList.remove('is-dragover');
         });
-        dropZone.addEventListener('drop', (e) => {
+        dropZone?.addEventListener('drop', (e) => {
             e.preventDefault();
-            dropZone.style.borderColor = '#3a3c48';
+            dropZone.classList.remove('is-dragover');
             if (e.dataTransfer.files && e.dataTransfer.files[0]) {
                 this._handleImageFile(e.dataTransfer.files[0]);
             }
         });
 
-        // 骨骼部位顯示開關
-        document.getElementById('toggleSkull').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleSkull(e.target.checked);
-        });
-        document.getElementById('toggleRibs').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleRibcage(e.target.checked);
-        });
-        document.getElementById('toggleShoulderGirdle').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleShoulderGirdle(e.target.checked);
-        });
-        document.getElementById('toggleArms').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleArms(e.target.checked);
-        });
-        document.getElementById('toggleForearms').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleForearms(e.target.checked);
-        });
-        document.getElementById('toggleHands').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleHands(e.target.checked);
-        });
-        document.getElementById('togglePelvis').addEventListener('change', (e) => {
-            this.anatomicalTorso.togglePelvis(e.target.checked);
-        });
-        document.getElementById('toggleFemurs').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleFemurs(e.target.checked);
-        });
-        document.getElementById('toggleLowerLegs').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleLowerLegs(e.target.checked);
-        });
-        document.getElementById('toggleFeet').addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleFeet(e.target.checked);
-        });
-
-        // 程式化肌肉層與單塊剝除互動控制
-        const ms = this.anatomicalTorso.muscleSystem;
-        document.getElementById('toggleMuscles')?.addEventListener('change', (e) => {
-            this.anatomicalTorso.toggleMuscles(e.target.checked);
-        });
-        const btnPeelMode = document.getElementById('btnMuscleModePeel');
-        const btnInspectMode = document.getElementById('btnMuscleModeInspect');
-        const syncMuscleModeUI = () => {
-            btnPeelMode?.classList.toggle('active', this.musclePeelMode);
-            btnInspectMode?.classList.toggle('active', !this.musclePeelMode);
-        };
-        btnPeelMode?.addEventListener('click', () => {
-            this.musclePeelMode = true;
-            ms?.selectMuscleById(null);
-            syncMuscleModeUI();
-        });
-        btnInspectMode?.addEventListener('click', () => {
-            this.musclePeelMode = false;
-            syncMuscleModeUI();
-        });
-        document.getElementById('btnMuscleUndo')?.addEventListener('click', () => {
-            const restoredName = ms?.undoPeel();
-            this._updateMuscleCounterUI();
-            if (restoredName && this.boneTooltip) {
-                this.boneTooltip.textContent = restoredName;
+        // Allow dropping a reference image directly onto the 3D studio viewport
+        const dropOverlay = document.getElementById('viewportDropOverlay');
+        this.viewportArea?.addEventListener('dragover', (e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+                e.preventDefault();
+                dropOverlay?.classList.add('is-visible');
             }
         });
-        document.getElementById('btnMusclePeelSuperficial')?.addEventListener('click', () => {
-            ms?.peelSuperficial();
-            this._updateMuscleCounterUI();
+        this.viewportArea?.addEventListener('dragleave', (e) => {
+            if (!e.relatedTarget || !this.viewportArea.contains(e.relatedTarget)) {
+                dropOverlay?.classList.remove('is-visible');
+            }
         });
-        document.getElementById('btnMuscleRestoreAll')?.addEventListener('click', () => {
-            ms?.restoreAll();
-            this._updateMuscleCounterUI();
+        this.viewportArea?.addEventListener('drop', (e) => {
+            dropOverlay?.classList.remove('is-visible');
+            const f = e.dataTransfer?.files?.[0];
+            if (f && f.type.startsWith('image/')) {
+                e.preventDefault();
+                this._handleImageFile(f);
+            }
         });
+
+        // Collapsible Reference Image panel toggle
+        document.getElementById('btnToggleRefPanel')?.addEventListener('click', () => {
+            const mc = document.querySelector('.main-container');
+            const isCollapsed = mc?.classList.contains('ref-collapsed');
+            if (mc?.classList.contains('focus-model-mode')) {
+                mc.classList.remove('focus-model-mode');
+            }
+            this._setReferencePanelOpen(Boolean(isCollapsed));
+        });
+        document.getElementById('btnCloseRefPanel')?.addEventListener('click', () => {
+            this._setReferencePanelOpen(false);
+        });
+
+        // Canvas Warm Studio / Dark Charcoal backdrop toggle
+        document.getElementById('btnToggleCanvasTheme')?.addEventListener('click', () => {
+            this._setCanvasTheme(this.canvasTheme === 'warm' ? 'dark' : 'warm');
+        });
+
+        // 3-Tab Right Studio Sidebar Controller
+        document.querySelectorAll('.sidebar-tab-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const tabId = btn.getAttribute('data-tab');
+                if (tabId) this._setActiveSidebarTab(tabId);
+            });
+        });
+
+        // Quick Layer Presets & Toast Undo
+        document.getElementById('btnToastUndo')?.addEventListener('click', () => {
+            if (typeof this._toastUndoHandler === 'function') {
+                const fn = this._toastUndoHandler;
+                this._toastUndoHandler = null;
+                fn();
+            }
+        });
+
+        // Anatomical structure visibility, single-part undo/restore & layer opacity controls
+        const ms = this.anatomicalTorso.muscleSystem;
+        const cs = this.anatomicalTorso.connectiveSystem;
+
+        const sliderSkeletonOpacity = document.getElementById('sliderSkeletonOpacity');
+        const valSkeletonOpacity = document.getElementById('valSkeletonOpacity');
         const sliderMuscleOpacity = document.getElementById('sliderMuscleOpacity');
         const valMuscleOpacity = document.getElementById('valMuscleOpacity');
+        const sliderConnectiveOpacity = document.getElementById('sliderConnectiveOpacity');
+        const valConnectiveOpacity = document.getElementById('valConnectiveOpacity');
+        const sliderMuscleBulk = document.getElementById('sliderMuscleBulk');
+        const valMuscleBulk = document.getElementById('valMuscleBulk');
+
+        const setLayerOpacities = (skelPct, musPct, connPct) => {
+            if (sliderSkeletonOpacity) sliderSkeletonOpacity.value = String(skelPct);
+            if (valSkeletonOpacity) valSkeletonOpacity.textContent = `${skelPct}%`;
+            this.anatomicalTorso.setSkeletonOpacity(skelPct / 100);
+
+            if (sliderMuscleOpacity) sliderMuscleOpacity.value = String(musPct);
+            if (valMuscleOpacity) valMuscleOpacity.textContent = `${musPct}%`;
+            ms?.setOpacity(musPct / 100);
+
+            if (sliderConnectiveOpacity) sliderConnectiveOpacity.value = String(connPct);
+            if (valConnectiveOpacity) valConnectiveOpacity.textContent = `${connPct}%`;
+            cs?.setOpacity(connPct / 100);
+
+            this._syncAllRanges();
+        };
+
+        document.getElementById('btnPresetFull')?.addEventListener('click', () => {
+            this.hiddenPartsHistory = [];
+            ms?.restoreAll();
+            cs?.restoreAll();
+            this.anatomicalTorso.restoreAllBones();
+            setLayerOpacities(100, 100, 100);
+            this._clearPartSelection();
+            this._updateMuscleCounterUI();
+            this._updateConnectiveCounterUI();
+            this._setActivePresetBtn('btnPresetFull');
+            this._showToast('Showing full anatomical layers');
+        });
+
+        document.getElementById('btnPresetDeep')?.addEventListener('click', () => {
+            this.hiddenPartsHistory = [];
+            ms?.restoreAll();
+            cs?.restoreAll();
+            this.anatomicalTorso.restoreAllBones();
+            setLayerOpacities(100, 100, 100);
+            ms?.peelSuperficial();
+            this._clearPartSelection();
+            this._updateMuscleCounterUI();
+            this._updateConnectiveCounterUI();
+            this._setActivePresetBtn('btnPresetDeep');
+            this._showToast('Superficial muscles hidden · Deep layer');
+        });
+
+        document.getElementById('btnPresetSkeleton')?.addEventListener('click', () => {
+            ms?.restoreAll();
+            setLayerOpacities(100, 0, 100);
+            this._clearPartSelection();
+            this._updateMuscleCounterUI();
+            this._updateConnectiveCounterUI();
+            this._setActivePresetBtn('btnPresetSkeleton');
+            this._showToast('Skeleton & connective view');
+        });
+
+        document.getElementById('btnPartUndo')?.addEventListener('click', () => {
+            const restored = this._undoLastHiddenPart();
+            if (restored) {
+                const cleanName = String(restored).replace(/\s*\((Left|Right)\)\s*$/i, '');
+                this._showToast(`Restored · ${cleanName}`);
+            } else {
+                this._showToast('No hidden structures to restore');
+            }
+        });
+        document.getElementById('btnRestoreAllParts')?.addEventListener('click', () => {
+            this.hiddenPartsHistory = [];
+            setLayerOpacities(100, 100, 100);
+            ms?.restoreAll();
+            cs?.restoreAll();
+            this.anatomicalTorso.restoreAllBones();
+            this._clearPartSelection();
+            this._updateMuscleCounterUI();
+            this._updateConnectiveCounterUI();
+            this._setActivePresetBtn('btnPresetFull');
+            this._showToast('All anatomical structures restored');
+        });
+
+        sliderSkeletonOpacity?.addEventListener('input', (e) => {
+            const pct = parseInt(e.target.value, 10);
+            if (valSkeletonOpacity) valSkeletonOpacity.textContent = `${pct}%`;
+            this._syncRangeVisual(e.target);
+            this.anatomicalTorso.setSkeletonOpacity(pct / 100);
+            if (pct === 0 && this.selectedPart?.kind === 'bone') {
+                this._clearPartSelection();
+            }
+        });
         sliderMuscleOpacity?.addEventListener('input', (e) => {
             const pct = parseInt(e.target.value, 10);
             if (valMuscleOpacity) valMuscleOpacity.textContent = `${pct}%`;
+            this._syncRangeVisual(e.target);
             ms?.setOpacity(pct / 100);
+            if (pct === 0 && this.selectedPart?.kind === 'muscle') {
+                this._clearPartSelection();
+            }
+        });
+        sliderConnectiveOpacity?.addEventListener('input', (e) => {
+            const pct = parseInt(e.target.value, 10);
+            if (valConnectiveOpacity) valConnectiveOpacity.textContent = `${pct}%`;
+            this._syncRangeVisual(e.target);
+            cs?.setOpacity(pct / 100);
+            if (pct === 0 && this.selectedPart?.kind === 'connective') {
+                this._clearPartSelection();
+            }
+        });
+        sliderMuscleBulk?.addEventListener('input', (e) => {
+            const v = parseInt(e.target.value, 10);
+            if (valMuscleBulk) {
+                if (v === 0) valMuscleBulk.textContent = 'Standard (0%)';
+                else if (v < 0) valMuscleBulk.textContent = `Lean (${v}%)`;
+                else valMuscleBulk.textContent = `Muscular (+${v}%)`;
+            }
+            this._syncRangeVisual(e.target);
+            ms?.setMuscleBulk(v / 100);
         });
         this._updateMuscleCounterUI();
+        this._updateConnectiveCounterUI();
 
         // 地面自動吸附開關
         document.getElementById('toggleGroundSnap')?.addEventListener('change', (e) => {
@@ -473,55 +924,12 @@ class App {
             if (this.groundMesh) this.groundMesh.visible = enabled;
         });
 
-        // 2D 骨架特徵線開關
+        // 2D skeleton landmarks toggle
         this.btnToggle2D.addEventListener('click', () => {
             this.show2DLandmarks = !this.show2DLandmarks;
             this.landmarkCanvas.style.display = this.show2DLandmarks ? 'block' : 'none';
-            this.btnToggle2D.textContent = this.show2DLandmarks ? '隱藏特徵線' : '顯示特徵線';
+            this.btnToggle2D.textContent = this.show2DLandmarks ? 'Hide Landmarks' : 'Show Landmarks';
             if (this.show2DLandmarks) this._draw2DLandmarks();
-        });
-
-        // 左右鏡像翻轉開關
-        const btnMirror = document.getElementById('btnToggleMirror');
-        btnMirror.addEventListener('click', () => {
-            this.poseEstimator.isMirrored = !this.poseEstimator.isMirrored;
-            btnMirror.classList.toggle('active', this.poseEstimator.isMirrored);
-            this.currentPose.thoracicRoll = -this.currentPose.thoracicRoll;
-            this.currentPose.lumbarRoll = -this.currentPose.lumbarRoll;
-            this.currentPose.thoracicYaw = -this.currentPose.thoracicYaw;
-            this.currentPose.cervicalYaw = -this.currentPose.cervicalYaw;
-            this.currentPose.headYaw = -this.currentPose.headYaw;
-            this.currentPose.headRoll = -this.currentPose.headRoll;
-
-            const tempArm = this.currentPose.leftArmRoll;
-            this.currentPose.leftArmRoll = -this.currentPose.rightArmRoll;
-            this.currentPose.rightArmRoll = -tempArm;
-
-            const tempHip = this.currentPose.leftHipRoll;
-            this.currentPose.leftHipRoll = -this.currentPose.rightHipRoll;
-            this.currentPose.rightHipRoll = -tempHip;
-
-            const tempHipP = this.currentPose.leftHipPitch;
-            this.currentPose.leftHipPitch = this.currentPose.rightHipPitch;
-            this.currentPose.rightHipPitch = tempHipP;
-
-            const tempKnee = this.currentPose.leftKneeFlex;
-            this.currentPose.leftKneeFlex = this.currentPose.rightKneeFlex;
-            this.currentPose.rightKneeFlex = tempKnee;
-
-            const tempAnk = this.currentPose.leftAnklePitch;
-            this.currentPose.leftAnklePitch = this.currentPose.rightAnklePitch;
-            this.currentPose.rightAnklePitch = tempAnk;
-
-            this.anatomicalTorso.setTorsoPose(this.currentPose);
-            this._updateSlidersUI();
-        });
-
-        // 正/背身翻轉切換開關 (快捷翻轉)
-        const btnToggleBack = document.getElementById('btnToggleBackStance');
-        btnToggleBack?.addEventListener('click', () => {
-            const nextMode = (this.currentStance === 'front') ? 'over_shoulder' : 'front';
-            this.setStanceMode(nextMode);
         });
 
         // 人體面向模式按鈕群 (正面 / 純背身 / 背身回眸)
@@ -602,9 +1010,10 @@ class App {
         }
 
         // 重置為 AI 姿態
-        document.getElementById('btnResetPose').addEventListener('click', () => {
+        document.getElementById('btnResetPose')?.addEventListener('click', () => {
             this._applyPose(this.aiPoseBackup);
             this._updateSlidersUI();
+            this._showToast('Pose reset to resting baseline');
         });
 
         // 性別骨骼形態切換
@@ -630,6 +1039,7 @@ class App {
         if (sliderRatio) {
             sliderRatio.addEventListener('input', (e) => {
                 const ratio = parseFloat(e.target.value);
+                this._syncRangeVisual(e.target);
                 this._setHeadRatio(ratio);
             });
         }
@@ -645,35 +1055,39 @@ class App {
         document.getElementById('btnTopView')?.addEventListener('click', () => this._setCameraView('top'));
         document.getElementById('btnResetCamera')?.addEventListener('click', () => this._fitCameraToSkeleton('front'));
 
-        // 放大與縮小控制 (頂部工具列按鈕 & 畫布懸浮按鈕)
-        document.getElementById('btnZoomIn')?.addEventListener('click', () => this._zoomCamera(0.80));
-        document.getElementById('btnZoomOut')?.addEventListener('click', () => this._zoomCamera(1.25));
+        // Canvas floating zoom controls
         document.getElementById('btnFloatZoomIn')?.addEventListener('click', () => this._zoomCamera(0.80));
         document.getElementById('btnFloatZoomOut')?.addEventListener('click', () => this._zoomCamera(1.25));
-        document.getElementById('btnFloatFit')?.addEventListener('click', () => this._fitCameraToSkeleton('front'));
 
-        // 浮動性別一鍵循環切換按鈕 (自適應 -> 強制女性 -> 強制男性 -> 自適應)
-        document.getElementById('btnFloatGender')?.addEventListener('click', () => {
-            if (this.genderMode === 'auto') {
-                this.genderMode = 'female';
-                this._setGender('female', true);
-            } else if (this.genderMode === 'female') {
-                this.genderMode = 'male';
-                this._setGender('male', true);
-            } else {
-                this.genderMode = 'auto';
-                if (this.currentPose && this.currentPose.suggestedGender) {
-                    this._setGender(this.currentPose.suggestedGender, false);
-                } else {
-                    this._setGender('female', false);
-                }
-            }
-            this._updateGenderUI();
+        // Expand / Focus 3D Model workspace toggle
+        const mainContainer = document.querySelector('.main-container');
+        const btnExpandViewport = document.getElementById('btnExpandViewport');
+        const iconExpandMax = document.getElementById('iconExpandMax');
+        const iconExpandMin = document.getElementById('iconExpandMin');
+        const setViewportFocusMode = (enabled) => {
+            if (!mainContainer || !btnExpandViewport) return;
+            const active = Boolean(enabled);
+            mainContainer.classList.toggle('focus-model-mode', active);
+            btnExpandViewport.classList.toggle('active', active);
+            btnExpandViewport.setAttribute('aria-pressed', String(active));
+            if (iconExpandMax) iconExpandMax.style.display = active ? 'none' : 'block';
+            if (iconExpandMin) iconExpandMin.style.display = active ? 'block' : 'none';
+            btnExpandViewport.title = active
+                ? 'Restore side panels (Shortcut Esc)'
+                : 'Expand 3D workspace';
+            this._onResize();
+            setTimeout(() => this._onResize(), 270);
+        };
+        btnExpandViewport?.addEventListener('click', () => {
+            const isExpanded = mainContainer?.classList.contains('focus-model-mode');
+            setViewportFocusMode(!isExpanded);
         });
 
+        this._updateGenderUI();
         this._updateStanceUI();
+        this._syncAllRanges();
 
-        // 鍵盤快速鍵支援 (+/- 放大縮小，F/0 全身置中)
+        // 鍵盤快速鍵支援 (+/- 放大縮小，F/0 全身置中，Esc 還原雙側面板)
         window.addEventListener('keydown', (e) => {
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
             if (e.key === '+' || e.key === '=') {
@@ -682,7 +1096,94 @@ class App {
                 this._zoomCamera(1.22);
             } else if (e.key === 'f' || e.key === 'F' || e.key === '0') {
                 this._fitCameraToSkeleton('front');
+            } else if (e.key === 'Escape' && mainContainer?.classList.contains('focus-model-mode')) {
+                setViewportFocusMode(false);
             }
+        });
+    }
+
+    _syncRangeVisual(input) {
+        if (!input) return;
+        const min = parseFloat(input.min || '0');
+        const max = parseFloat(input.max || '100');
+        const val = parseFloat(input.value || '0');
+        const span = Math.max(1e-6, max - min);
+        const pct = THREE.MathUtils.clamp(((val - min) / span) * 100, 0, 100);
+        input.style.setProperty('--range-pct', `${pct.toFixed(1)}%`);
+    }
+
+    _syncAllRanges() {
+        document.querySelectorAll('input.range-slider').forEach((el) => this._syncRangeVisual(el));
+    }
+
+    _setReferencePanelOpen(open) {
+        const mc = document.querySelector('.main-container');
+        const btn = document.getElementById('btnToggleRefPanel');
+        if (!mc) return;
+        const shouldOpen = Boolean(open);
+        mc.classList.toggle('ref-collapsed', !shouldOpen);
+        btn?.classList.toggle('is-open', shouldOpen);
+        btn?.setAttribute('aria-pressed', String(shouldOpen));
+        this._onResize();
+        setTimeout(() => this._onResize(), 270);
+    }
+
+    _setActiveSidebarTab(tabId) {
+        const tabs = ['anatomy', 'pose', 'studio'];
+        const idx = Math.max(0, tabs.indexOf(tabId));
+        const indicator = document.getElementById('sidebarTabsIndicator');
+        if (indicator) {
+            indicator.style.transform = `translateX(${idx * 100}%)`;
+        }
+        document.querySelectorAll('.sidebar-tab-btn').forEach((btn) => {
+            const isAct = btn.getAttribute('data-tab') === tabId;
+            btn.classList.toggle('active', isAct);
+            btn.setAttribute('aria-selected', String(isAct));
+        });
+        const paneMap = {
+            anatomy: 'tabPaneAnatomy',
+            pose: 'tabPanePose',
+            studio: 'tabPaneStudio'
+        };
+        Object.entries(paneMap).forEach(([k, id]) => {
+            const pane = document.getElementById(id);
+            pane?.classList.toggle('is-active', k === tabId);
+        });
+    }
+
+    _setActivePresetBtn(btnId) {
+        ['btnPresetFull', 'btnPresetDeep', 'btnPresetSkeleton'].forEach((id) => {
+            document.getElementById(id)?.classList.toggle('active', id === btnId);
+        });
+    }
+
+    _showToast(message, undoAction = null) {
+        const toast = document.getElementById('atlasToast');
+        const textEl = document.getElementById('atlasToastText');
+        const undoBtn = document.getElementById('btnToastUndo');
+        if (!toast || !textEl) return;
+
+        if (this._toastTimer) {
+            clearTimeout(this._toastTimer);
+            this._toastTimer = null;
+        }
+        textEl.textContent = message;
+        this._toastUndoHandler = typeof undoAction === 'function' ? undoAction : null;
+        if (undoBtn) {
+            undoBtn.style.display = this._toastUndoHandler ? 'inline-flex' : 'none';
+        }
+        toast.classList.add('is-visible');
+        this._toastTimer = setTimeout(() => {
+            toast.classList.remove('is-visible');
+            this._toastUndoHandler = null;
+        }, 3600);
+    }
+
+    _schedulePoseUpdate() {
+        if (this._poseRafId !== null) return;
+        this._poseRafId = requestAnimationFrame(() => {
+            this._poseRafId = null;
+            this.anatomicalTorso.setTorsoPose(this.currentPose);
         });
     }
 
@@ -693,8 +1194,9 @@ class App {
         slider.addEventListener('input', (e) => {
             const deg = parseFloat(e.target.value);
             label.textContent = `${deg}°`;
+            this._syncRangeVisual(e.target);
             this.currentPose[propName] = deg * (Math.PI / 180);
-            this.anatomicalTorso.setTorsoPose(this.currentPose);
+            this._schedulePoseUpdate();
         });
     }
 
@@ -770,6 +1272,7 @@ class App {
             sliderRatio.value = this.currentPose.headToBodyRatio;
             valRatio.textContent = this._getRatioDesc(this.currentPose.headToBodyRatio);
         }
+        this._syncAllRanges();
     }
 
     _updateMuscleCounterUI() {
@@ -780,13 +1283,21 @@ class App {
         badge.textContent = stats.total > 0 ? `${stats.remaining} / ${stats.total}` : 'Loading...';
     }
 
+    _updateConnectiveCounterUI() {
+        const badge = document.getElementById('valConnectiveCounter');
+        const cs = this.anatomicalTorso?.connectiveSystem;
+        if (!badge || !cs) return;
+        const stats = cs.getStats();
+        badge.textContent = stats.total > 0 ? `${stats.visibleCount} / ${stats.total}` : 'Loading...';
+    }
+
     _getRatioDesc(ratio) {
-        let desc = '亞洲大眾寫實';
-        if (ratio < 6.9) desc = '厚實/亞洲日常';
-        else if (ratio <= 7.2) desc = '亞洲大眾寫實';
-        else if (ratio <= 7.7) desc = '修長/時尚模特';
-        else desc = '古典藝術雕塑';
-        return `${ratio.toFixed(1)} 頭身 (${desc})`;
+        let desc = 'Standard Realistic';
+        if (ratio < 6.9) desc = 'Compact / Everyday';
+        else if (ratio <= 7.2) desc = 'Standard Realistic';
+        else if (ratio <= 7.7) desc = 'Slender / Fashion Model';
+        else desc = 'Classical Ideal';
+        return `${ratio.toFixed(1)} Heads (${desc})`;
     }
 
     _setGender(gender, isManual = false) {
@@ -808,38 +1319,17 @@ class App {
         btnFemale?.classList.toggle('active', this.genderMode === 'female');
         btnMale?.classList.toggle('active', this.genderMode === 'male');
 
-        if (this.statusText && this.statusText.textContent) {
-            const gLabel = this.currentGender === 'male' ? '♂ 男性骨架' : '♀ 女性骨架';
-            this.statusText.textContent = this.statusText.textContent.replace(/性別 \([♀♂] [男女]性骨架\)/, `性別 (${gLabel})`);
-        }
-
-        const btnFloatG = document.getElementById('btnFloatGender');
-        if (btnFloatG) {
-            if (this.genderMode === 'auto') {
-                btnFloatG.textContent = '⚖️';
-                btnFloatG.title = `骨骼性別：AI 自適應 (${this.currentGender === 'female' ? '♀ 女' : '♂ 男'}，點擊強制女性)`;
-            } else if (this.genderMode === 'female') {
-                btnFloatG.textContent = '♀';
-                btnFloatG.title = '骨骼性別：強制女性 (點擊切換為男性)';
-            } else {
-                btnFloatG.textContent = '♂';
-                btnFloatG.title = '骨骼性別：強制男性 (點擊切換為自適應)';
-            }
-        }
-
         if (badge) {
             const ratioDesc = (this.currentPose && this.currentPose.shoulderToHipRatio)
-                ? ` (肩臀比 ${this.currentPose.shoulderToHipRatio})`
+                ? ` (${this.currentPose.shoulderToHipRatio})`
                 : '';
+            badge.style.color = '';
             if (this.genderMode === 'auto') {
-                badge.style.color = '#6ee7b7';
-                badge.textContent = (this.currentGender === 'female' ? '♀ 女性 (自適應)' : '♂ 男性 (自適應)') + ratioDesc;
+                badge.textContent = (this.currentGender === 'female' ? 'Female (Auto)' : 'Male (Auto)') + ratioDesc;
             } else if (this.genderMode === 'female') {
-                badge.style.color = '#f472b6';
-                badge.textContent = '♀ 女性形態 (纖細柔美、寬圓骨盆)';
+                badge.textContent = 'Female · Slender';
             } else {
-                badge.style.color = '#60a5fa';
-                badge.textContent = '♂ 男性形態 (寬肩倒三角、剛挺粗壯)';
+                badge.textContent = 'Male · Broad';
             }
         }
     }
@@ -856,13 +1346,6 @@ class App {
                 this.aiPoseBackup = { ...newPose };
                 this.currentPose = { ...newPose };
                 this._updateSlidersUI();
-
-                const ratioStr = newPose.headToBodyRatio ? `${newPose.headToBodyRatio} 頭身` : '7.1 頭身';
-                const genderStr = this.currentGender === 'female' ? '♀ 女性骨架' : '♂ 男性骨架';
-                const backStr = newPose.isBackStance ? (newPose.isOverShoulderLook ? '、背身回眸模式' : '、純背身模式 (180° 後背視角)') : '、正面模式';
-                const profileStr = newPose.isProfileStance ? `、側身模式 (${newPose.profileSign < 0 ? '面向左' : '面向右'} 90°)` : '';
-                const handTrackStr = (newPose.rightHandAngles || newPose.leftHandAngles) ? '與 21 節點逐指動態追蹤' : '';
-                this.statusText.textContent = `✅ 姿態已切換！已適應人物頭身比 (${ratioStr})、性別 (${genderStr})${backStr}${profileStr}${handTrackStr}`;
                 return;
             }
         } catch (err) {
@@ -900,7 +1383,6 @@ class App {
         }
         this._applyPose(this.currentPose);
         this._updateSlidersUI();
-        this.statusText.textContent = `✅ 已手動切換為 ${mode === 'back' ? '純背身模式 (180°)' : (mode === 'over_shoulder' ? '背身回眸模式' : '正面模式')}`;
     }
 
     _updateStanceUI() {
@@ -914,15 +1396,13 @@ class App {
         btnOver?.classList.toggle('active', this.currentStance === 'over_shoulder');
 
         if (badge) {
+            badge.style.color = '';
             if (this.currentStance === 'back') {
-                badge.textContent = '🔄 純背身 (180°)';
-                badge.style.color = '#f59e0b';
+                badge.textContent = 'Back (180°)';
             } else if (this.currentStance === 'over_shoulder') {
-                badge.textContent = '👀 背身回眸';
-                badge.style.color = '#ec4899';
+                badge.textContent = 'Over-Shoulder';
             } else {
-                badge.textContent = '🧍 正面模式';
-                badge.style.color = '#6ee7b7';
+                badge.textContent = 'Front';
             }
         }
     }
@@ -934,7 +1414,10 @@ class App {
 
         const slider = document.getElementById('sliderHeadRatio');
         const valEl = document.getElementById('valHeadRatio');
-        if (slider) slider.value = ratio;
+        if (slider) {
+            slider.value = ratio;
+            this._syncRangeVisual(slider);
+        }
         if (valEl) valEl.textContent = this._getRatioDesc(ratio);
 
         this._fitCameraToSkeleton();
@@ -943,7 +1426,10 @@ class App {
     _getTargetY() {
         if (this.anatomicalTorso && this.anatomicalTorso.rootGroup) {
             this.anatomicalTorso.rootGroup.updateMatrixWorld(true);
-            const bbox = new THREE.Box3().setFromObject(this.anatomicalTorso.rootGroup);
+            let bbox = this.anatomicalTorso.computeSkeletonBounds();
+            if (bbox.isEmpty()) {
+                bbox = new THREE.Box3().setFromObject(this.anatomicalTorso.rootGroup);
+            }
             if (!bbox.isEmpty()) {
                 return (bbox.max.y + bbox.min.y) * 0.5;
             }
@@ -960,7 +1446,10 @@ class App {
 
         if (this.anatomicalTorso && this.anatomicalTorso.rootGroup) {
             this.anatomicalTorso.rootGroup.updateMatrixWorld(true);
-            const bbox = new THREE.Box3().setFromObject(this.anatomicalTorso.rootGroup);
+            let bbox = this.anatomicalTorso.computeSkeletonBounds();
+            if (bbox.isEmpty()) {
+                bbox = new THREE.Box3().setFromObject(this.anatomicalTorso.rootGroup);
+            }
             if (!bbox.isEmpty()) {
                 skeletonHeight = Math.max(16, bbox.max.y - bbox.min.y);
                 skeletonWidth = Math.max(16, bbox.max.x - bbox.min.x);
@@ -1044,61 +1533,172 @@ class App {
         this.controls.update();
     }
 
+    _sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    _showAtlasLoader(statusText = 'Extracting anatomical landmarks...') {
+        const token = ++this._atlasLoaderToken;
+        if (!this.atlasOverlay) return token;
+
+        this.atlasOverlay.classList.remove('is-collapsing', 'is-locked');
+        this.atlasOverlay.querySelectorAll('.atlas-initial').forEach((el) => {
+            el.style.transition = '';
+            el.style.transform = '';
+        });
+        if (this.atlasStatusLabel) {
+            this.atlasStatusLabel.textContent = statusText;
+        }
+        void this.atlasOverlay.offsetWidth;
+        this.atlasOverlay.classList.add('is-visible');
+        this.atlasOverlay.setAttribute('aria-hidden', 'false');
+        this._atlasShowTime = performance.now();
+        return token;
+    }
+
+    _setAtlasLoaderStatus(token, statusText) {
+        if (!this.atlasOverlay || token !== this._atlasLoaderToken) return;
+        if (this.atlasStatusLabel) {
+            this.atlasStatusLabel.textContent = statusText;
+        }
+    }
+
+    _hideAtlasLoaderImmediate(token) {
+        if (!this.atlasOverlay || token !== this._atlasLoaderToken) return;
+        this.atlasOverlay.classList.remove('is-visible', 'is-collapsing', 'is-locked');
+        this.atlasOverlay.setAttribute('aria-hidden', 'true');
+        this.atlasOverlay.querySelectorAll('.atlas-initial').forEach((el) => {
+            el.style.transition = '';
+            el.style.transform = '';
+        });
+    }
+
+    async _finishAtlasLoader(token) {
+        if (!this.atlasOverlay || token !== this._atlasLoaderToken) return;
+
+        const minHold = Math.max(0, 480 - (performance.now() - this._atlasShowTime));
+        if (minHold > 0) {
+            await this._sleep(minHold);
+        }
+        if (token !== this._atlasLoaderToken) return;
+
+        const initials = Array.from(this.atlasOverlay.querySelectorAll('.atlas-initial'));
+        if (initials.length === 5) {
+            const rects = initials.map((el) => el.getBoundingClientRect());
+            const scale = 1.44;
+            const gap = Math.max(10, rects[0].height * 0.24);
+            const scaledW = rects.map((r) => r.width * scale);
+            const totalW = scaledW.reduce((acc, w) => acc + w, 0) + gap * (initials.length - 1);
+            const targetCenterX = window.innerWidth / 2;
+            const targetCenterY = window.innerHeight / 2;
+            let curX = targetCenterX - totalW / 2;
+
+            const deltas = rects.map((r, i) => {
+                const tx = curX + scaledW[i] / 2;
+                const dx = tx - (r.left + r.width / 2);
+                const dy = targetCenterY - (r.top + r.height / 2);
+                curX += scaledW[i] + gap;
+                return { dx, dy };
+            });
+
+            this.atlasOverlay.classList.add('is-collapsing');
+            await this._sleep(110);
+            if (token !== this._atlasLoaderToken) return;
+
+            initials.forEach((el, i) => {
+                const { dx, dy } = deltas[i];
+                el.style.transition = 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)';
+                el.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${scale})`;
+            });
+
+            await this._sleep(420);
+            if (token !== this._atlasLoaderToken) return;
+            this.atlasOverlay.classList.add('is-locked');
+
+            await this._sleep(460);
+            if (token !== this._atlasLoaderToken) return;
+        }
+
+        this.atlasOverlay.classList.remove('is-visible');
+        await this._sleep(320);
+        if (token !== this._atlasLoaderToken) return;
+
+        this.atlasOverlay.classList.remove('is-collapsing', 'is-locked');
+        this.atlasOverlay.setAttribute('aria-hidden', 'true');
+        initials.forEach((el) => {
+            el.style.transition = '';
+            el.style.transform = '';
+        });
+    }
+
     async _handleImageFile(file) {
-        this.statusText.textContent = "載入並分析模特兒圖片中...";
+        const loaderToken = this._showAtlasLoader('Extracting anatomical landmarks...');
         const reader = new FileReader();
+        reader.onerror = () => {
+            this._hideAtlasLoaderImmediate(loaderToken);
+        };
         reader.onload = async (e) => {
             const img = new Image();
+            img.onerror = () => {
+                this._hideAtlasLoaderImmediate(loaderToken);
+            };
             img.onload = async () => {
                 this.originalImageElement = img;
 
                 this.emptyPlaceholder.style.display = 'none';
                 this.referenceImage.src = img.src;
                 this.referenceImage.style.display = 'block';
+                document.getElementById('btnToggleRefPanel')?.classList.add('has-image');
+                this._setReferencePanelOpen(true);
 
-                const pose = await this.poseEstimator.estimateFromImage(img);
-                if (pose) {
-                    // 每次上傳新圖片時，自動恢復為 AI 自適應性別偵測，避免前一張圖的手動切換鎖定新圖片
-                    this.genderMode = 'auto';
-                    if (pose.suggestedGender) {
-                        this._setGender(pose.suggestedGender, false);
-                    }
-                    this._applyPose(pose);
-                    this.aiPoseBackup = { ...pose };
-                    this._updateSlidersUI();
-                    this._updateGenderUI();
-                    this.lastLandmarks2D = pose.landmarks2D;
+                // Yield two frames so the warm-white ATLAS overlay & CSS sweep paint cleanly before MediaPipe WASM runs
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                await this._sleep(30);
 
-                    if (pose.isBackStance) {
-                        this.currentStance = pose.isOverShoulderLook ? 'over_shoulder' : 'back';
+                let hasLandmarks = false;
+                try {
+                    const pose = await this.poseEstimator.estimateFromImage(img);
+                    if (pose) {
+                        this._setAtlasLoaderStatus(loaderToken, 'Aligning skeletal & muscle layers...');
+                        // Reset gender detection mode to auto for new image uploads
+                        this.genderMode = 'auto';
+                        if (pose.suggestedGender) {
+                            this._setGender(pose.suggestedGender, false);
+                        }
+                        this._applyPose(pose);
+                        this.aiPoseBackup = { ...pose };
+                        this._updateSlidersUI();
+                        this._updateGenderUI();
+                        this.lastLandmarks2D = pose.landmarks2D;
+
+                        if (pose.isBackStance) {
+                            this.currentStance = pose.isOverShoulderLook ? 'over_shoulder' : 'back';
+                        } else {
+                            this.currentStance = 'front';
+                        }
+                        this._updateStanceUI();
+
+                        // Frame the full skeleton after pose estimation completes
+                        this._fitCameraToSkeleton('front');
+
+                        if (pose.landmarks2D) {
+                            this.btnToggle2D.textContent = this.show2DLandmarks ? 'Hide Landmarks' : 'Show Landmarks';
+                            this.btnToggle2D.style.display = 'inline-block';
+                            this.landmarkCanvas.style.display = 'block';
+                            this._draw2DLandmarks();
+                            hasLandmarks = true;
+                        }
                     } else {
-                        this.currentStance = 'front';
+                        this._resetToNeutralPose();
                     }
-                    this._updateStanceUI();
-
-                    // 識別完成後自動將視角調至最適全身比例，讓使用者第一眼看到完整人體骨架
-                    this._fitCameraToSkeleton('front');
-
-                    if (pose.landmarks2D) {
-                        this.btnToggle2D.style.display = 'inline-block';
-                        this.landmarkCanvas.style.display = 'block';
-                        this._draw2DLandmarks();
-                    }
-
-                    const engineBadge = (pose.semanticSource === 'gemini-vlm')
-                        ? `[🤖 Gemini AI 預判] `
-                        : `[🧠 Holistic 視覺預判] `;
-                    const ratioStr = pose.headToBodyRatio ? `${pose.headToBodyRatio} 頭身` : '7.1 頭身';
-                    const genderStr = this.currentGender === 'female' ? '♀ 女性骨架' : '♂ 男性骨架';
-                    const backStr = pose.isBackStance ? (pose.isOverShoulderLook ? '、背身回眸模式' : '、純背身模式 (180° 後背視角)') : '';
-                    const profileStr = pose.isProfileStance ? `、側身模式 (${pose.profileSign < 0 ? '面向左' : '面向右'} 90°)` : '';
-                    const claspedStr = pose.isOverheadClasped ? '、過頂拱手閉環' : '';
-                    const handTrackStr = (pose.rightHandAngles || pose.leftHandAngles) ? '與 21 節點逐指動態追蹤' : '';
-                    const truncStr = pose.isLegsTruncated ? '、下肢裁切照 (已鎖定標準站姿)' : '';
-                    this.statusText.textContent = `✅ ${engineBadge}姿態識別完成！頭身比 (${ratioStr})、性別 (${genderStr})${backStr}${profileStr}${claspedStr}${handTrackStr}${truncStr}`;
-                } else {
+                } catch (err) {
+                    console.error('[ATLAS] Pose estimation error:', err);
                     this._resetToNeutralPose();
-                    this.statusText.textContent = "未識別到完整人體 (可能為純背面或過度遮擋視角)，已重置為標準解剖姿態";
+                } finally {
+                    await this._finishAtlasLoader(loaderToken);
+                }
+                if (hasLandmarks) {
+                    this._draw2DLandmarks();
                 }
             };
             img.src = e.target.result;

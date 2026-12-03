@@ -20,3 +20,11 @@ venv/
 # OS
 Thumbs.db
 
+
+# Large build-source asset (>100 MB GitHub limit; only used by scripts/*.py)
+z-anatomy-muscles-rigged.glb
+
+# Private project report documents
+*.pdf
+*.pptx
+

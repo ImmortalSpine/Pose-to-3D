@@ -19,7 +19,8 @@ import {
     FOOT_STATIC_NAMES,
     loadMedicalSkeletonGLB
 } from './medicalSkeletonLoader.js?v=9.0';
-import { AnatomicalMuscleSystem } from './muscleEngine.js?v=11.3';
+import { AnatomicalMuscleSystem } from './muscleEngine.js?v=36.0';
+import { AnatomicalConnectiveSystem } from './connectiveEngine.js?v=23.3';
 
 function toVec3(arr) {
     return new THREE.Vector3(arr[0], arr[1], arr[2]);
@@ -94,14 +95,14 @@ export class AnatomicalTorso {
         this.lowerLimbs = {
             left: {
                 hipJoint: null, femurAlign: null, femurCaliber: null,
-                femur: null, patella: null,
+                femur: null, patellaJoint: null, patella: null,
                 kneeJoint: null, tibiaAlign: null, tibiaCaliber: null,
                 tibia: null, fibula: null,
                 ankleJoint: null, footGroup: null, footMesh: null
             },
             right: {
                 hipJoint: null, femurAlign: null, femurCaliber: null,
-                femur: null, patella: null,
+                femur: null, patellaJoint: null, patella: null,
                 kneeJoint: null, tibiaAlign: null, tibiaCaliber: null,
                 tibia: null, fibula: null,
                 ankleJoint: null, footGroup: null, footMesh: null
@@ -128,6 +129,8 @@ export class AnatomicalTorso {
         this.shoulderBaseX = 4.30;
         this.carryingAngle = 0.22;
         this.selectedBoneName = null;
+        this.skeletonOpacity = 1.0;
+        this._baseMatOpacities = { bone: 1.0, cartilage: 0.86, disc: 1.0, enamel: 1.0, selectedBone: 1.0 };
         this._lastPose = null;
 
         // 材質庫
@@ -169,6 +172,17 @@ export class AnatomicalTorso {
         this.muscleSystem = new AnatomicalMuscleSystem(this);
         this.rootGroup.add(this.muscleSystem.muscleGroup);
 
+        // 建立關節囊與韌帶結締組織系統 (Z-Anatomy Joints & Ligaments Layer)
+        this.connectiveSystem = new AnatomicalConnectiveSystem(this);
+        this.rootGroup.add(this.connectiveSystem.connectiveGroup);
+
+        // 單一骨骼隱藏 / 個別透明度覆寫狀態
+        this.boneOpacities = new Map();
+        this.hiddenBones = new Set();
+        this._boneCustomMaterials = new Map();
+        this._boneMeshes = [];
+        this._boneMeshSet = new Set();
+
         this.setGender('female');
 
         // 非同步載入開源醫學 CT 掃描 206 塊骨骼模型
@@ -182,6 +196,8 @@ export class AnatomicalTorso {
             humerusJoint: null, humerusAlign: null, humerusCaliber: null, humerus: null,
             elbowJoint: null, forearmAlign: null, ulnaCaliber: null, ulna: null,
             radiusGroup: null, radiusAlign: null, radiusCaliber: null, radiusMesh: null,
+            forearmRoll1Group: null, forearmRoll1Align: null,
+            forearmRoll2Group: null, forearmRoll2Align: null,
             radProxLocal: null, radDistRestLocal: null, ulnaDistLocal: null, wristRestLocal: null,
             pronationAxisLocal: null,
             handGroup: null, handAlign: null, handMesh: null, handJoints: null,
@@ -239,8 +255,59 @@ export class AnatomicalTorso {
 
         const engName = BONE_ENGLISH_NAMES[nodeName] || nodeName;
         this._tagAndStyleMesh(mesh, engName, mat);
+        mesh.traverse(child => {
+            if (child.isMesh && child.geometry) {
+                if (!child.geometry.boundingBox) {
+                    child.geometry.computeBoundingBox();
+                }
+                if (!this._boneMeshSet.has(child)) {
+                    this._boneMeshSet.add(child);
+                    this._boneMeshes.push(child);
+                }
+            }
+        });
         parentGroup.add(mesh);
         return mesh;
+    }
+
+    /**
+     * 依選取狀態與單一骨骼透明度覆寫同步骨骼材質（避免污染肌肉或結締組織材質）
+     */
+    _syncBoneChildMaterial(child) {
+        if (!child || !child.isMesh || child.userData.isCavityHole || !child.userData.boneName) {
+            return;
+        }
+        if (!child.userData.origMaterial) {
+            child.userData.origMaterial = child.material;
+        }
+        const bName = child.userData.boneName;
+        const isSelected = Boolean(this.selectedBoneName && bName === this.selectedBoneName);
+        const customOp = this.boneOpacities?.get(bName);
+        const hasCustomFade = (customOp !== undefined && customOp < 0.99);
+
+        if (!hasCustomFade) {
+            child.material = isSelected ? this.materials.selectedBone : child.userData.origMaterial;
+            return;
+        }
+
+        let customMat = this._boneCustomMaterials.get(child.uuid);
+        if (!customMat) {
+            customMat = child.userData.origMaterial.clone();
+            this._boneCustomMaterials.set(child.uuid, customMat);
+        }
+        const refMat = isSelected ? this.materials.selectedBone : child.userData.origMaterial;
+        customMat.color.copy(refMat.color);
+        if (refMat.emissive && customMat.emissive) {
+            customMat.emissive.copy(refMat.emissive);
+            customMat.emissiveIntensity = refMat.emissiveIntensity ?? 0;
+        }
+        const op = Math.max(0.0, Math.min(1.0, customOp * (this.skeletonOpacity ?? 1.0)));
+        const isOpaque = op >= 0.99;
+        customMat.opacity = op;
+        customMat.transparent = !isOpaque;
+        customMat.depthWrite = isOpaque;
+        customMat.needsUpdate = true;
+        child.material = customMat;
     }
 
     /**
@@ -250,15 +317,113 @@ export class AnatomicalTorso {
         this.selectedBoneName = boneName;
         if (!this.rootGroup) return;
         this.rootGroup.traverse(child => {
-            if (child.isMesh && !child.userData.isCavityHole) {
-                if (!child.userData.origMaterial) {
-                    child.userData.origMaterial = child.material;
+            if (child.isMesh && !child.userData.isCavityHole && child.userData.boneName) {
+                this._syncBoneChildMaterial(child);
+            }
+        });
+    }
+
+    /**
+     * 顯示或隱藏指定英文名稱的單一骨骼網格（保留其子關節與附屬肢體）
+     */
+    setBoneHidden(boneName, hidden = true) {
+        if (!this.rootGroup || !boneName) return false;
+        let found = false;
+        const globalVisible = (this.skeletonOpacity ?? 1.0) > 0.005;
+        this.rootGroup.traverse(child => {
+            if (child.isMesh && !child.userData.isCavityHole && child.userData.boneName === boneName) {
+                child.visible = !hidden && globalVisible;
+                found = true;
+            }
+        });
+        if (found) {
+            if (hidden) {
+                this.hiddenBones.add(boneName);
+                if (this.selectedBoneName === boneName) {
+                    this.selectBoneByName(null);
                 }
-                if (boneName && child.userData.boneName === boneName) {
-                    child.material = this.materials.selectedBone;
-                } else {
-                    child.material = child.userData.origMaterial;
-                }
+            } else {
+                this.hiddenBones.delete(boneName);
+            }
+        }
+        return found;
+    }
+
+    /**
+     * 調整單一骨骼網格的獨立透明度 (0.10 ~ 1.0)
+     */
+    setBoneOpacity(boneName, opacity) {
+        if (!this.rootGroup || !boneName) return;
+        const clamped = Math.max(0.10, Math.min(1.0, opacity));
+        if (clamped >= 0.99) {
+            this.boneOpacities.delete(boneName);
+        } else {
+            this.boneOpacities.set(boneName, clamped);
+        }
+        this.rootGroup.traverse(child => {
+            if (child.isMesh && !child.userData.isCavityHole && child.userData.boneName === boneName) {
+                this._syncBoneChildMaterial(child);
+            }
+        });
+    }
+
+    getBoneOpacity(boneName) {
+        if (!boneName) return 1.0;
+        if (this.boneOpacities?.has(boneName)) {
+            return this.boneOpacities.get(boneName);
+        }
+        return 1.0;
+    }
+
+    restoreAllBones() {
+        this.hiddenBones?.clear();
+        this.boneOpacities?.clear();
+        this.selectedBoneName = null;
+        const hideAll = (this.skeletonOpacity ?? 1.0) <= 0.005;
+        if (!this.rootGroup) return;
+        this.rootGroup.traverse(child => {
+            if (!child.isMesh) return;
+            if (child.userData.isCavityHole) {
+                child.visible = !hideAll;
+                return;
+            }
+            if (child.userData.boneName) {
+                child.visible = !hideAll;
+                this._syncBoneChildMaterial(child);
+            }
+        });
+    }
+
+    setSkeletonOpacity(opacity) {
+        const op = Math.max(0.0, Math.min(1.0, opacity));
+        this.skeletonOpacity = op;
+        const hideAll = op <= 0.005;
+
+        for (const [key, mat] of Object.entries(this.materials)) {
+            if (!mat) continue;
+            const baseOp = this._baseMatOpacities[key] ?? 1.0;
+            const effectiveOp = Math.max(0.0, Math.min(1.0, baseOp * op));
+            const isOpaque = effectiveOp >= 0.99;
+            mat.opacity = effectiveOp;
+            mat.transparent = !isOpaque;
+            mat.depthWrite = isOpaque;
+            mat.needsUpdate = true;
+        }
+
+        if (hideAll && this.selectedBoneName) {
+            this.selectedBoneName = null;
+        }
+
+        if (!this.rootGroup) return;
+        this.rootGroup.traverse(child => {
+            if (!child.isMesh) return;
+            if (child.userData.isCavityHole) {
+                child.visible = !hideAll;
+                return;
+            }
+            if (child.userData.boneName) {
+                child.visible = !hideAll && !this.hiddenBones?.has(child.userData.boneName);
+                this._syncBoneChildMaterial(child);
             }
         });
     }
@@ -487,6 +652,20 @@ export class AnatomicalTorso {
         radiusCaliber.add(radiusAlign);
         rec.radiusAlign = radiusAlign;
 
+        // 5b. 前臂漸進滾轉輔助骨節 (ForearmRoll1 = 33.3%, ForearmRoll2 = 66.7%)
+        for (const idx of [1, 2]) {
+            const rollGroup = new THREE.Group();
+            rollGroup.name = `ForearmRoll${idx}_Group_${side}`;
+            rollGroup.position.copy(rec.radProxLocal);
+            elbowJoint.add(rollGroup);
+            const rollAlign = new THREE.Group();
+            rollAlign.name = `ForearmRoll${idx}_Align_${side}`;
+            rollAlign.quaternion.copy(qAlignFore);
+            rollGroup.add(rollAlign);
+            rec[`forearmRoll${idx}Group`] = rollGroup;
+            rec[`forearmRoll${idx}Align`] = rollAlign;
+        }
+
         // 6. 手部關節鏈 (Carpals -> Metacarpals -> 5 指 MCP / PIP / DIP)
         const handGroup = new THREE.Group();
         handGroup.name = `Hand_Group_${side}`;
@@ -570,9 +749,20 @@ export class AnatomicalTorso {
         rec.femurCaliber = femurCaliber;
         rec.femur = femurCaliber;
 
+        const pTrochlea = new THREE.Vector3(sign * P.kneePivotX, 0.454, -0.012);
+        const patellaJoint = new THREE.Group();
+        patellaJoint.name = `Patella_Joint_${side}`;
+        patellaJoint.position.set(
+            (pTrochlea.x - pHip.x) * S,
+            (pTrochlea.y - pHip.y) * S,
+            (pTrochlea.z - pHip.z) * S
+        );
+        femurAlign.add(patellaJoint);
+        rec.patellaJoint = patellaJoint;
+
         const patellaGroup = new THREE.Group();
         patellaGroup.name = `Patella_${side}`;
-        femurAlign.add(patellaGroup);
+        patellaJoint.add(patellaGroup);
         rec.patella = patellaGroup;
 
         // 3. 膝關節
@@ -762,7 +952,7 @@ export class AnatomicalTorso {
                 this._mountMesh(
                     meshMap[`patella_${s}`],
                     rec.patella,
-                    [sign * P.hipPivotX, P.hipPivotY, P.hipPivotZ],
+                    [sign * P.kneePivotX, 0.454, -0.012],
                     `patella_${s}`
                 );
                 this._mountMesh(
@@ -947,6 +1137,9 @@ export class AnatomicalTorso {
         if (this.muscleSystem) {
             this.muscleSystem.update();
         }
+        if (this.connectiveSystem) {
+            this.connectiveSystem.update();
+        }
 
         return this.currentGender;
     }
@@ -968,6 +1161,12 @@ export class AnatomicalTorso {
                 this.headScale * config.headAspect[2]
             );
         }
+        if (this.muscleSystem) {
+            this.muscleSystem.update();
+        }
+        if (this.connectiveSystem) {
+            this.connectiveSystem.update();
+        }
         return this.headScale;
     }
 
@@ -987,9 +1186,18 @@ export class AnatomicalTorso {
 
         // 沿著真實解剖學旋前/旋後斜軸 (遠端尺骨頭 -> 近端橈骨頭) 進行單一剛體旋轉
         // 確保近端橈骨頭於肘關節內原位自轉，且遠端橈骨與腕骨/手掌維持剛體貼合、絕不脫臼或產生間隙
-        const rotAngle = -sign * twistAngle;
+        // 限制最大旋前角於 ±168° (2.93 rad) 以內，避免恰好跨過 ±180° 造成 DQS 雙四元數對蹠翻轉
+        const clampedTwist = Math.max(-2.93, Math.min(2.93, twistAngle));
+        const rotAngle = -sign * clampedTwist;
         const qPron = new THREE.Quaternion().setFromAxisAngle(rec.pronationAxisLocal, rotAngle);
         rec.radiusGroup.quaternion.copy(qPron);
+
+        if (rec.forearmRoll1Group) {
+            rec.forearmRoll1Group.quaternion.setFromAxisAngle(rec.pronationAxisLocal, rotAngle * (1 / 3));
+        }
+        if (rec.forearmRoll2Group) {
+            rec.forearmRoll2Group.quaternion.setFromAxisAngle(rec.pronationAxisLocal, rotAngle * (2 / 3));
+        }
 
         if (rec.handGroup) {
             const wristOffset = rec.wristRestLocal.clone().sub(rec.radProxLocal).applyQuaternion(qPron);
@@ -1109,6 +1317,9 @@ export class AnatomicalTorso {
         if (this.shoulderGirdle[side].handJoints) {
             this._applyHandGestureDirect(this.shoulderGirdle[side].handJoints, side, gesture);
         }
+        if (this.muscleSystem) {
+            this.muscleSystem.update();
+        }
     }
 
     setFingerAngles(side, fingerAngles) {
@@ -1116,6 +1327,9 @@ export class AnatomicalTorso {
         this.shoulderGirdle[side].currentGesture = fingerAngles;
         if (this.shoulderGirdle[side].handJoints) {
             this._applyHandGestureDirect(this.shoulderGirdle[side].handJoints, side, fingerAngles);
+        }
+        if (this.muscleSystem) {
+            this.muscleSystem.update();
         }
     }
 
@@ -1287,8 +1501,8 @@ export class AnatomicalTorso {
                         rec.restScapulaPos.z * ribZScale + scapRot * 0.15
                     );
                     if (rec.scapulaMesh) {
-                        rec.scapulaMesh.rotation.z = -sign * scapRot;
-                        rec.scapulaMesh.rotation.y = -sign * scapRot * 0.15;
+                        rec.scapulaMesh.rotation.z = sign * scapRot;
+                        rec.scapulaMesh.rotation.y = sign * scapRot * 0.15;
                     }
                 }
 
@@ -1334,6 +1548,9 @@ export class AnatomicalTorso {
             hL.rotation.y = leftHipYaw;
             hL.rotation.z = leftHipRoll;
         }
+        if (this.lowerLimbs.left.patellaJoint) {
+            this.lowerLimbs.left.patellaJoint.rotation.x = leftKneeFlex * 0.45;
+        }
         if (this.lowerLimbs.left.kneeJoint) {
             this.lowerLimbs.left.kneeJoint.rotation.x = leftKneeFlex;
         }
@@ -1352,6 +1569,9 @@ export class AnatomicalTorso {
             hR.rotation.y = rightHipYaw;
             hR.rotation.z = rightHipRoll;
         }
+        if (this.lowerLimbs.right.patellaJoint) {
+            this.lowerLimbs.right.patellaJoint.rotation.x = rightKneeFlex * 0.45;
+        }
         if (this.lowerLimbs.right.kneeJoint) {
             this.lowerLimbs.right.kneeJoint.rotation.x = rightKneeFlex;
         }
@@ -1363,15 +1583,82 @@ export class AnatomicalTorso {
             aR.rotation.z = rightAnkleRoll;
         }
 
-        // 9. 同步更新附著肌肉幾何形態 (於接地前依局部關節矩陣重算)
+        // 9. 同步更新附著肌肉與結締組織幾何形態 (於接地前依局部關節矩陣重算)
+        this.rootGroup.updateMatrixWorld(true);
         if (this.muscleSystem) {
-            this.muscleSystem.update();
+            this.muscleSystem.update(true);
+        }
+        if (this.connectiveSystem) {
+            this.connectiveSystem.update(true);
         }
 
         // 10. 地面自動吸附 (Auto Ground Snap)
         if (this.autoGroundSnap) {
             this.snapToGround(this.groundY);
         }
+    }
+
+    _isObjectVisible(obj) {
+        let cur = obj;
+        while (cur) {
+            if (cur.visible === false) return false;
+            if (cur === this.rootGroup) break;
+            cur = cur.parent;
+        }
+        return true;
+    }
+
+    computeSkeletonBounds(outBox = new THREE.Box3()) {
+        outBox.makeEmpty();
+        if (!this.isMedicalLoaded || this._boneMeshes.length === 0) return outBox;
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (const mesh of this._boneMeshes) {
+            if (!this._isObjectVisible(mesh)) continue;
+            const bb = mesh.geometry?.boundingBox;
+            if (!bb || bb.isEmpty()) continue;
+            const e = mesh.matrixWorld.elements;
+            const lxMin = bb.min.x, lyMin = bb.min.y, lzMin = bb.min.z;
+            const lxMax = bb.max.x, lyMax = bb.max.y, lzMax = bb.max.z;
+            const xLo = e[12] + (e[0] >= 0 ? e[0] * lxMin : e[0] * lxMax) + (e[4] >= 0 ? e[4] * lyMin : e[4] * lyMax) + (e[8] >= 0 ? e[8] * lzMin : e[8] * lzMax);
+            const xHi = e[12] + (e[0] >= 0 ? e[0] * lxMax : e[0] * lxMin) + (e[4] >= 0 ? e[4] * lyMax : e[4] * lyMin) + (e[8] >= 0 ? e[8] * lzMax : e[8] * lzMin);
+            const yLo = e[13] + (e[1] >= 0 ? e[1] * lxMin : e[1] * lxMax) + (e[5] >= 0 ? e[5] * lyMin : e[5] * lyMax) + (e[9] >= 0 ? e[9] * lzMin : e[9] * lzMax);
+            const yHi = e[13] + (e[1] >= 0 ? e[1] * lxMax : e[1] * lxMin) + (e[5] >= 0 ? e[5] * lyMax : e[5] * lyMin) + (e[9] >= 0 ? e[9] * lzMax : e[9] * lzMin);
+            const zLo = e[14] + (e[2] >= 0 ? e[2] * lxMin : e[2] * lxMax) + (e[6] >= 0 ? e[6] * lyMin : e[6] * lyMax) + (e[10] >= 0 ? e[10] * lzMin : e[10] * lzMax);
+            const zHi = e[14] + (e[2] >= 0 ? e[2] * lxMax : e[2] * lxMin) + (e[6] >= 0 ? e[6] * lyMax : e[6] * lyMin) + (e[10] >= 0 ? e[10] * lzMax : e[10] * lzMin);
+            if (xLo < minX) minX = xLo;
+            if (xHi > maxX) maxX = xHi;
+            if (yLo < minY) minY = yLo;
+            if (yHi > maxY) maxY = yHi;
+            if (zLo < minZ) minZ = zLo;
+            if (zHi > maxZ) maxZ = zHi;
+        }
+        if (Number.isFinite(minX)) {
+            outBox.min.set(minX, minY, minZ);
+            outBox.max.set(maxX, maxY, maxZ);
+        }
+        return outBox;
+    }
+
+    _computeMeshMinY(mesh) {
+        const posAttr = mesh.geometry?.attributes?.position;
+        if (!posAttr || posAttr.count === 0) return Infinity;
+        const e = mesh.matrixWorld.elements;
+        const e1 = e[1], e5 = e[5], e9 = e[9], e13 = e[13];
+        let minY = Infinity;
+        if (!posAttr.isInterleavedBufferAttribute && posAttr.itemSize === 3) {
+            const arr = posAttr.array;
+            for (let i = 0, len = posAttr.count * 3; i < len; i += 3) {
+                const wy = e1 * arr[i] + e5 * arr[i + 1] + e9 * arr[i + 2] + e13;
+                if (wy < minY) minY = wy;
+            }
+        } else {
+            for (let i = 0, n = posAttr.count; i < n; i++) {
+                const wy = e1 * posAttr.getX(i) + e5 * posAttr.getY(i) + e9 * posAttr.getZ(i) + e13;
+                if (wy < minY) minY = wy;
+            }
+        }
+        return minY;
     }
 
     snapToGround(groundY = -25.5) {
@@ -1381,13 +1668,37 @@ export class AnatomicalTorso {
         this.rootGroup.position.y = 0;
         this.rootGroup.updateMatrixWorld(true);
 
-        const bbox = new THREE.Box3().setFromObject(this.rootGroup);
-        if (bbox.isEmpty()) {
+        let exactMinY = Infinity;
+        if (this._boneMeshes.length > 0) {
+            const candidates = [];
+            for (const mesh of this._boneMeshes) {
+                if (!this._isObjectVisible(mesh)) continue;
+                const bb = mesh.geometry?.boundingBox;
+                if (!bb || bb.isEmpty()) continue;
+                const e = mesh.matrixWorld.elements;
+                const obbMinY = e[13]
+                    + (e[1] >= 0 ? e[1] * bb.min.x : e[1] * bb.max.x)
+                    + (e[5] >= 0 ? e[5] * bb.min.y : e[5] * bb.max.y)
+                    + (e[9] >= 0 ? e[9] * bb.min.z : e[9] * bb.max.z);
+                candidates.push({ mesh, obbMinY });
+            }
+            candidates.sort((a, b) => a.obbMinY - b.obbMinY);
+            for (const c of candidates) {
+                if (c.obbMinY >= exactMinY) break;
+                const mMinY = this._computeMeshMinY(c.mesh);
+                if (mMinY < exactMinY) exactMinY = mMinY;
+            }
+        } else {
+            const bbox = new THREE.Box3().setFromObject(this.rootGroup);
+            if (!bbox.isEmpty()) exactMinY = bbox.min.y;
+        }
+
+        if (!Number.isFinite(exactMinY)) {
             this.rootGroup.position.y = prevY;
             return prevY;
         }
 
-        const targetOffsetY = groundY - bbox.min.y;
+        const targetOffsetY = groundY - exactMinY;
         this.rootGroup.position.y = targetOffsetY;
         this.rootGroup.updateMatrixWorld(true);
         return targetOffsetY;
@@ -1402,6 +1713,12 @@ export class AnatomicalTorso {
     toggleMuscles(visible) {
         if (this.muscleSystem) {
             this.muscleSystem.setVisible(visible);
+        }
+    }
+
+    toggleConnective(visible) {
+        if (this.connectiveSystem) {
+            this.connectiveSystem.setVisible(visible);
         }
     }
 
