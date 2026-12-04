@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=32.0">
+    <link rel="stylesheet" href="style.css?v=33.0">
 
     <!-- MediaPipe Holistic -->
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
@@ -122,12 +122,21 @@
                             <div class="part-card-title" id="partCardTitle">Clavicle</div>
                             <div class="part-card-meta" id="partCardMeta">Bone</div>
                         </div>
-                        <button class="part-card-close" id="btnPartCardClose" type="button" title="Close">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <line x1="18" y1="6" x2="6" y2="18"/>
-                                <line x1="6" y1="6" x2="18" y2="18"/>
-                            </svg>
-                        </button>
+                        <div class="part-card-header-actions">
+                            <button class="part-card-icon-btn part-card-info-btn" id="btnPartInfo" type="button" title="Anatomical Info" aria-label="Anatomical Info" aria-expanded="false">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <circle cx="12" cy="12" r="10"/>
+                                    <line x1="12" y1="16" x2="12" y2="12"/>
+                                    <line x1="12" y1="8" x2="12.01" y2="8"/>
+                                </svg>
+                            </button>
+                            <button class="part-card-close" id="btnPartCardClose" type="button" title="Close" aria-label="Close">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <line x1="18" y1="6" x2="6" y2="18"/>
+                                    <line x1="6" y1="6" x2="18" y2="18"/>
+                                </svg>
+                            </button>
+                        </div>
                     </div>
                     <div class="part-card-actions">
                         <button class="part-card-btn" id="btnPartHide" type="button" title="Hide this structure">
@@ -156,6 +165,35 @@
                         <input type="range" class="range-slider" id="sliderPartOpacity" min="10" max="100" value="100">
                     </div>
                 </div>
+
+                <!-- BioDigital-style Slide-Out Medical Info Panel -->
+                <aside class="anatomy-info-drawer" id="anatomyInfoDrawer" role="complementary" aria-label="Anatomical Details" aria-hidden="true">
+                    <div class="info-drawer-header">
+                        <div class="info-drawer-header-top">
+                            <div class="info-badge-row" id="infoDrawerBadges"></div>
+                            <button class="info-drawer-close" id="btnCloseInfoDrawer" type="button" title="Close Info Panel" aria-label="Close Info Panel">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <line x1="18" y1="6" x2="6" y2="18"/>
+                                    <line x1="6" y1="6" x2="18" y2="18"/>
+                                </svg>
+                            </button>
+                        </div>
+                        <h2 class="info-drawer-title" id="infoDrawerTitle">Anatomical Structure</h2>
+                        <div class="info-drawer-latin" id="infoDrawerLatin"></div>
+                    </div>
+                    <div class="info-drawer-body" id="infoDrawerBody"></div>
+                    <div class="info-drawer-footer">
+                        <span class="info-drawer-source">Terminologia Anatomica · Z-Anatomy</span>
+                        <a class="info-drawer-wiki-link" id="infoDrawerWikiLink" href="#" target="_blank" rel="noopener noreferrer">
+                            <span>Read on Wikipedia</span>
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                                <polyline points="15 3 21 3 21 9"/>
+                                <line x1="10" y1="14" x2="21" y2="3"/>
+                            </svg>
+                        </a>
+                    </div>
+                </aside>
 
                 <!-- Top-Right Floating Canvas Controls (Theme, Zoom, Expand) -->
                 <div class="viewport-floating-controls">
@@ -789,6 +827,6 @@
     </div>
 
     <!-- Main App Script -->
-    <script type="module" src="app.js?v=36.0"></script>
+    <script type="module" src="app.js?v=37.0"></script>
 </body>
 </html>

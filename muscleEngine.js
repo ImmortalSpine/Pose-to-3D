@@ -721,6 +721,8 @@ export class AnatomicalMuscleSystem {
             obj.frustumCulled = false;
 
             obj.userData.muscleId = fullId;
+            obj.userData.muscleKey = tmpl.key;
+            obj.userData.muscleSide = side;
             obj.userData.muscleName = fullName;
             obj.userData.muscleLayer = tmpl.layer;
             obj.userData.muscleRegion = tmpl.region;

@@ -4,8 +4,9 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { AnatomicalTorso } from './anatomy.js?v=36.0';
+import { AnatomicalTorso } from './anatomy.js?v=37.0';
 import { TorsoPoseEstimator } from './poseDetector.js?v=9.3';
+import { getAnatomyInfo, preloadAnatomyInfo } from './anatomyInfoLoader.js?v=1.0';
 
 class App {
     constructor() {
@@ -38,6 +39,8 @@ class App {
         this.hiddenPartsHistory = [];
         this.selectedPart = null;
         this.partFadeOpen = false;
+        this.infoDrawerOpen = false;
+        this._infoRequestSeq = 0;
 
         // 人體面向狀態 ('front' | 'back' | 'over_shoulder')
         this.currentStance = 'front';
@@ -252,6 +255,7 @@ class App {
             finalized = true;
             clearTimeout(fallbackTimer);
             this._finishAtlasLoader(this._initialLoadToken);
+            preloadAnatomyInfo();
         };
         const checkAllReady = () => {
             if (ready.skeleton && ready.muscles && ready.connective) {
@@ -316,6 +320,7 @@ class App {
         this.partCard = document.getElementById('partInspectorCard');
         this.partCardTitle = document.getElementById('partCardTitle');
         this.partCardMeta = document.getElementById('partCardMeta');
+        this.btnPartInfo = document.getElementById('btnPartInfo');
         this.btnPartCardClose = document.getElementById('btnPartCardClose');
         this.btnPartHide = document.getElementById('btnPartHide');
         this.btnPartFade = document.getElementById('btnPartFade');
@@ -323,9 +328,35 @@ class App {
         this.sliderPartOpacity = document.getElementById('sliderPartOpacity');
         this.valPartOpacity = document.getElementById('valPartOpacity');
         this.btnPartOpacityReset = document.getElementById('btnPartOpacityReset');
+        this.infoDrawer = document.getElementById('anatomyInfoDrawer');
+        this.btnCloseInfoDrawer = document.getElementById('btnCloseInfoDrawer');
+        this.infoDrawerTitle = document.getElementById('infoDrawerTitle');
+        this.infoDrawerLatin = document.getElementById('infoDrawerLatin');
+        this.infoDrawerBadges = document.getElementById('infoDrawerBadges');
+        this.infoDrawerBody = document.getElementById('infoDrawerBody');
+        this.infoDrawerWikiLink = document.getElementById('infoDrawerWikiLink');
         this.selectedBoneAnchorLocal = null;
         this.selectedBoneMesh = null;
         this.partCardUserPos = null;
+
+        if (this.infoDrawer) {
+            for (const evt of ['pointerdown', 'click', 'wheel', 'touchstart', 'touchmove']) {
+                this.infoDrawer.addEventListener(evt, (e) => e.stopPropagation(), { passive: true });
+            }
+        }
+
+        this.btnPartInfo?.addEventListener('click', () => {
+            if (!this.selectedPart) return;
+            if (this.infoDrawerOpen) {
+                this._closeInfoDrawer();
+            } else {
+                this._openInfoDrawer(this.selectedPart);
+            }
+        });
+
+        this.btnCloseInfoDrawer?.addEventListener('click', () => {
+            this._closeInfoDrawer();
+        });
 
         if (this.partCard) {
             for (const evt of ['pointerdown', 'click', 'wheel']) {
@@ -475,6 +506,10 @@ class App {
             return {
                 kind: 'muscle',
                 id: ud.muscleId,
+                key: ud.muscleKey || null,
+                side: ud.muscleSide || null,
+                region: ud.muscleRegion || null,
+                layer: ud.muscleLayer || null,
                 name: ud.muscleName || ud.muscleId,
                 meta: `Muscle · ${layerLabel}`
             };
@@ -483,6 +518,9 @@ class App {
             return {
                 kind: 'connective',
                 id: ud.connectiveId,
+                key: ud.connectiveKey || null,
+                side: ud.connectiveSide || null,
+                meshBases: Array.isArray(ud.connectiveMeshBases) ? ud.connectiveMeshBases : [],
                 name: ud.connectiveName || ud.connectiveId,
                 meta: ud.connectiveCategory || 'Connective Tissue'
             };
@@ -491,6 +529,7 @@ class App {
             return {
                 kind: 'bone',
                 id: ud.boneName,
+                key: ud.boneKey || null,
                 name: ud.boneName,
                 meta: 'Bone'
             };
@@ -523,6 +562,10 @@ class App {
         if (this.valPartOpacity) this.valPartOpacity.textContent = `${pct}%`;
 
         this._syncPartFadeRowUI();
+        this._syncPartInfoBtnUI();
+        if (this.infoDrawerOpen) {
+            this._loadAndRenderPartInfo(part);
+        }
         if (this.partCard) {
             this.partCard.style.display = 'block';
             this._updateBoneTooltipPosition();
@@ -539,8 +582,227 @@ class App {
         this.partFadeOpen = false;
         this.partCardUserPos = null;
         this._syncPartFadeRowUI();
+        this._closeInfoDrawer();
         if (this.partCard) {
             this.partCard.style.display = 'none';
+        }
+    }
+
+    _syncPartInfoBtnUI() {
+        if (!this.btnPartInfo) return;
+        this.btnPartInfo.classList.toggle('active', this.infoDrawerOpen);
+        this.btnPartInfo.setAttribute('aria-expanded', this.infoDrawerOpen ? 'true' : 'false');
+    }
+
+    _openInfoDrawer(part) {
+        if (!part || !this.infoDrawer) return;
+        this.infoDrawerOpen = true;
+        this.infoDrawer.classList.add('is-open');
+        this.infoDrawer.setAttribute('aria-hidden', 'false');
+        this._syncPartInfoBtnUI();
+        this._loadAndRenderPartInfo(part);
+        this._updateBoneTooltipPosition();
+    }
+
+    _closeInfoDrawer() {
+        this._infoRequestSeq += 1;
+        this.infoDrawerOpen = false;
+        if (this.infoDrawer) {
+            this.infoDrawer.classList.remove('is-open');
+            this.infoDrawer.setAttribute('aria-hidden', 'true');
+        }
+        this._syncPartInfoBtnUI();
+        this._updateBoneTooltipPosition();
+    }
+
+    async _loadAndRenderPartInfo(part) {
+        if (!part || !this.infoDrawerBody) return;
+        const seq = ++this._infoRequestSeq;
+
+        const cleanTitle = String(part.name || '').replace(/\s*\((Left|Right)\)\s*$/i, '') || 'Anatomical Structure';
+        if (this.infoDrawerTitle) this.infoDrawerTitle.textContent = cleanTitle;
+        if (this.infoDrawerLatin) this.infoDrawerLatin.textContent = '';
+        if (this.infoDrawerBadges) this.infoDrawerBadges.replaceChildren();
+        if (this.infoDrawerWikiLink) this.infoDrawerWikiLink.style.display = 'none';
+
+        const loadingEl = document.createElement('div');
+        loadingEl.className = 'info-drawer-state';
+        loadingEl.textContent = 'Loading anatomical reference...';
+        this.infoDrawerBody.replaceChildren(loadingEl);
+
+        try {
+            const info = await getAnatomyInfo(part);
+            if (seq !== this._infoRequestSeq || !this.infoDrawerOpen) return;
+            if (!info) {
+                const emptyEl = document.createElement('div');
+                emptyEl.className = 'info-drawer-state';
+                emptyEl.textContent = 'No anatomical details available for this structure.';
+                this.infoDrawerBody.replaceChildren(emptyEl);
+                return;
+            }
+
+            if (this.infoDrawerTitle) this.infoDrawerTitle.textContent = info.displayName;
+            if (this.infoDrawerLatin) this.infoDrawerLatin.textContent = info.entry?.latin || '';
+
+            if (this.infoDrawerBadges) {
+                const badges = [];
+                const kindBadge = document.createElement('span');
+                kindBadge.className = 'info-kind-badge';
+                const dot = document.createElement('span');
+                dot.className = `info-kind-dot is-${info.kind}`;
+                const kindText = document.createElement('span');
+                if (info.kind === 'muscle') {
+                    kindText.textContent = info.meta || 'Muscle';
+                } else if (info.kind === 'connective') {
+                    kindText.textContent = info.entry?.classification || info.meta || 'Connective Tissue';
+                } else {
+                    kindText.textContent = info.entry?.boneType || info.meta || 'Bone';
+                }
+                kindBadge.append(dot, kindText);
+                badges.push(kindBadge);
+
+                if (info.side) {
+                    const sideBadge = document.createElement('span');
+                    sideBadge.className = 'info-side-badge';
+                    sideBadge.textContent = `${info.side} Side`;
+                    badges.push(sideBadge);
+                }
+                this.infoDrawerBadges.replaceChildren(...badges);
+            }
+
+            const entry = info.entry;
+            if (!entry) {
+                const missingEl = document.createElement('div');
+                missingEl.className = 'info-drawer-state';
+                missingEl.textContent = 'Detailed reference entry was not found for this structure.';
+                this.infoDrawerBody.replaceChildren(missingEl);
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+
+            if (entry.region) {
+                const regionSec = document.createElement('div');
+                regionSec.className = 'info-section';
+                const regionLbl = document.createElement('div');
+                regionLbl.className = 'info-section-label';
+                regionLbl.textContent = 'Anatomical Region';
+                const regionVal = document.createElement('div');
+                regionVal.className = 'info-summary';
+                regionVal.textContent = entry.region;
+                regionSec.append(regionLbl, regionVal);
+                fragment.appendChild(regionSec);
+            }
+
+            if (entry.summary) {
+                const sumSec = document.createElement('div');
+                sumSec.className = 'info-section';
+                const sumLbl = document.createElement('div');
+                sumLbl.className = 'info-section-label';
+                sumLbl.textContent = 'Overview';
+                const sumVal = document.createElement('p');
+                sumVal.className = 'info-summary';
+                sumVal.textContent = entry.summary;
+                sumSec.append(sumLbl, sumVal);
+                fragment.appendChild(sumSec);
+            }
+
+            let facts = [];
+            if (info.kind === 'muscle') {
+                facts = [
+                    ['Origin', entry.origin],
+                    ['Insertion', entry.insertion],
+                    ['Action', entry.action],
+                    ['Innervation', entry.innervation],
+                    ['Blood Supply', entry.bloodSupply]
+                ];
+            } else if (info.kind === 'connective') {
+                facts = [
+                    ['Attachments', entry.attachments],
+                    ['Joints Stabilized', entry.stabilizes],
+                    ['Biomechanical Function', entry.function],
+                    ['Innervation', entry.innervation],
+                    ['Blood Supply', entry.bloodSupply]
+                ];
+            } else {
+                facts = [
+                    ['Articulations', entry.articulations],
+                    ['Key Landmarks', entry.landmarks],
+                    ['Muscle & Ligament Attachments', entry.attachments],
+                    ['Function', entry.function],
+                    ['Blood Supply', entry.bloodSupply]
+                ];
+            }
+
+            const validFacts = facts.filter(([, val]) => Boolean(val));
+            if (validFacts.length > 0) {
+                const factsSec = document.createElement('div');
+                factsSec.className = 'info-section';
+                const factsLbl = document.createElement('div');
+                factsLbl.className = 'info-section-label';
+                factsLbl.textContent = 'Anatomical Specifications';
+                const factList = document.createElement('div');
+                factList.className = 'info-fact-list';
+                for (const [label, val] of validFacts) {
+                    const item = document.createElement('div');
+                    item.className = 'info-fact-item';
+                    const k = document.createElement('div');
+                    k.className = 'info-fact-key';
+                    k.textContent = label;
+                    const v = document.createElement('div');
+                    v.className = 'info-fact-val';
+                    v.textContent = val;
+                    item.append(k, v);
+                    factList.appendChild(item);
+                }
+                factsSec.append(factsLbl, factList);
+                fragment.appendChild(factsSec);
+            }
+
+            if (info.includedStructures.length > 0) {
+                const incSec = document.createElement('div');
+                incSec.className = 'info-section';
+                const incLbl = document.createElement('div');
+                incLbl.className = 'info-section-label';
+                incLbl.textContent = `Included Structures (${info.includedStructures.length})`;
+                const chipList = document.createElement('div');
+                chipList.className = 'info-chip-list';
+                for (const structName of info.includedStructures) {
+                    const chip = document.createElement('span');
+                    chip.className = 'info-chip';
+                    chip.textContent = structName;
+                    chipList.appendChild(chip);
+                }
+                incSec.append(incLbl, chipList);
+                fragment.appendChild(incSec);
+            }
+
+            if (entry.clinical) {
+                const clinBox = document.createElement('div');
+                clinBox.className = 'info-clinical-box';
+                const clinTitle = document.createElement('div');
+                clinTitle.className = 'info-clinical-title';
+                clinTitle.textContent = 'Clinical Relevance';
+                const clinText = document.createElement('div');
+                clinText.className = 'info-clinical-text';
+                clinText.textContent = entry.clinical;
+                clinBox.append(clinTitle, clinText);
+                fragment.appendChild(clinBox);
+            }
+
+            this.infoDrawerBody.replaceChildren(fragment);
+            this.infoDrawerBody.scrollTop = 0;
+
+            if (this.infoDrawerWikiLink && info.wikiUrl) {
+                this.infoDrawerWikiLink.href = info.wikiUrl;
+                this.infoDrawerWikiLink.style.display = 'inline-flex';
+            }
+        } catch (err) {
+            if (seq !== this._infoRequestSeq || !this.infoDrawerOpen) return;
+            const errEl = document.createElement('div');
+            errEl.className = 'info-drawer-state';
+            errEl.textContent = 'Unable to load anatomical reference data. Please check local server connection.';
+            this.infoDrawerBody.replaceChildren(errEl);
         }
     }
 
@@ -678,11 +940,12 @@ class App {
         const screenX = (worldPt.x * 0.5 + 0.5) * width;
         const screenY = (-worldPt.y * 0.5 + 0.5) * height;
 
+        const minLeft = (this.infoDrawerOpen && width > 640) ? 380 : 12;
         const preferRight = (screenX + 18 + cardW <= width - 12);
         const rawLeft = preferRight ? (screenX + 18) : (screenX - cardW - 18);
         const rawTop = screenY - cardH * 0.45;
 
-        const clampedX = Math.max(12, Math.min(width - cardW - 12, rawLeft));
+        const clampedX = Math.max(minLeft, Math.min(width - cardW - 12, rawLeft));
         const clampedY = Math.max(12, Math.min(height - cardH - 12, rawTop));
 
         this.partCard.style.left = `${clampedX}px`;
@@ -1096,8 +1359,12 @@ class App {
                 this._zoomCamera(1.22);
             } else if (e.key === 'f' || e.key === 'F' || e.key === '0') {
                 this._fitCameraToSkeleton('front');
-            } else if (e.key === 'Escape' && mainContainer?.classList.contains('focus-model-mode')) {
-                setViewportFocusMode(false);
+            } else if (e.key === 'Escape') {
+                if (this.infoDrawerOpen) {
+                    this._closeInfoDrawer();
+                } else if (mainContainer?.classList.contains('focus-model-mode')) {
+                    setViewportFocusMode(false);
+                }
             }
         });
     }

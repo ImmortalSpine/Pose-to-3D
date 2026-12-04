@@ -513,6 +513,9 @@ export class AnatomicalConnectiveSystem {
         mesh.receiveShadow = true;
         mesh.frustumCulled = false;
         mesh.userData.connectiveId = fullId;
+        mesh.userData.connectiveKey = tmpl.key;
+        mesh.userData.connectiveSide = side;
+        mesh.userData.connectiveMeshBases = Array.isArray(tmpl.meshBases) ? [...tmpl.meshBases] : [];
         mesh.userData.connectiveName = fullName;
         mesh.userData.connectiveCategory = tmpl.category || 'Connective Tissue';
         mesh.userData.defaultMaterial = defaultMat;

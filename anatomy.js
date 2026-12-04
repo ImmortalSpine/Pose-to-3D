@@ -19,8 +19,8 @@ import {
     FOOT_STATIC_NAMES,
     loadMedicalSkeletonGLB
 } from './medicalSkeletonLoader.js?v=9.0';
-import { AnatomicalMuscleSystem } from './muscleEngine.js?v=36.0';
-import { AnatomicalConnectiveSystem } from './connectiveEngine.js?v=23.3';
+import { AnatomicalMuscleSystem } from './muscleEngine.js?v=37.0';
+import { AnatomicalConnectiveSystem } from './connectiveEngine.js?v=24.0';
 
 function toVec3(arr) {
     return new THREE.Vector3(arr[0], arr[1], arr[2]);
@@ -208,12 +208,13 @@ export class AnatomicalTorso {
     /**
      * 為網格與子網格賦予標準英文解剖學名稱 (English Bone Name) 與指定材質
      */
-    _tagAndStyleMesh(mesh, boneName, mat = this.materials.bone) {
+    _tagAndStyleMesh(mesh, boneName, mat = this.materials.bone, boneKey = null) {
         if (!mesh) return mesh;
         mesh.material = mat;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         mesh.userData.boneName = boneName;
+        mesh.userData.boneKey = boneKey;
         mesh.userData.origMaterial = mat;
         mesh.traverse(child => {
             if (child.isMesh) {
@@ -221,6 +222,7 @@ export class AnatomicalTorso {
                 child.castShadow = true;
                 child.receiveShadow = true;
                 child.userData.boneName = boneName;
+                child.userData.boneKey = boneKey;
                 child.userData.origMaterial = mat;
             }
         });
@@ -254,7 +256,7 @@ export class AnatomicalTorso {
         }
 
         const engName = BONE_ENGLISH_NAMES[nodeName] || nodeName;
-        this._tagAndStyleMesh(mesh, engName, mat);
+        this._tagAndStyleMesh(mesh, engName, mat, nodeName);
         mesh.traverse(child => {
             if (child.isMesh && child.geometry) {
                 if (!child.geometry.boundingBox) {
